@@ -22,6 +22,7 @@ import calendar as calmod
 import datetime as dt
 import hashlib
 import html
+import html.parser
 import json
 import os
 import re
@@ -773,6 +774,164 @@ def notes_text(description):
     return clip(text, MAX_NOTES)
 
 
+# The notes as markup for the popup (Qt StyledText). Descriptions are written
+# by whoever sent the invitation, so only these tags pass, with no attributes
+# but an http(s) href. Images, fonts, colours, scripts and styles never do: an
+# image would be fetched, telling the sender the notes were opened.
+NOTES_TAGS = {"b": "b", "strong": "b", "i": "i", "em": "i", "u": "u", "ul": "ul", "ol": "ol", "li": "li"}
+NOTES_BREAKS = {"br", "p", "div", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre"}
+NOTES_SKIP = {"script", "style", "head", "title", "template", "noscript"}
+NOTES_HTML_RE = re.compile(r"(?i)<(?:a|b|i|u|br|p|div|span|ul|ol|li|strong|em|font|html|body|table)\b[^>]*>")
+NOTES_URL_RE = re.compile(r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&*+,;=%()]+")
+NOTES_HREF_RE = re.compile(r"https?://[^\s\"'<>\\`]+")
+
+
+def notes_url_end(url):
+    """A URL found in text without the punctuation after it or an unmatched ")"."""
+    while url:
+        if url[-1] in ".,;:!?" or (url[-1] == ")" and url.count("(") < url.count(")")):
+            url = url[:-1]
+        else:
+            break
+    return url
+
+
+def notes_linkify(text):
+    """Escaped text with each http(s) address a link (the href unescaped: Qt
+    hands it back as written, and NOTES_URL_RE has no quote or bracket)."""
+    out, last = [], 0
+    for m in NOTES_URL_RE.finditer(text):
+        if m.start() < last:
+            continue
+        url = notes_url_end(m.group(0))
+        if len(url) <= len("https://"):
+            continue
+        out.append(html.escape(text[last:m.start()]))
+        out.append(f'<a href="{url}">{html.escape(url)}</a>')
+        last = m.start() + len(url)
+    out.append(html.escape(text[last:]))
+    return "".join(out)
+
+
+class NotesHTML(html.parser.HTMLParser):
+    def __init__(self, limit, newlines):
+        super().__init__(convert_charrefs=True)
+        self.out, self.open, self.left, self.newlines = [], [], limit, newlines
+        self.skip = 0      # inside script, style, ...
+        self.link = None   # the open <a>: True when written as a link, False when not
+        self.space = True  # the output ends in white space or a break
+
+    def text(self, data):
+        if self.skip or self.left <= 0:
+            return
+        if self.newlines:
+            data = data.replace("\r\n", "\n").replace("\r", "\n")
+            parts = [re.sub(r"[ \t\f\v]+", " ", p) for p in data.split("\n")]
+        else:
+            parts = [re.sub(r"\s+", " ", data)]
+        for i, part in enumerate(parts):
+            if i:
+                self.br()
+            if self.space:
+                part = part.lstrip(" ")
+            if not part:
+                continue
+            part = part[:self.left]
+            self.left -= len(part)
+            self.out.append(html.escape(part) if self.link is not None else notes_linkify(part))
+            self.space = part.endswith(" ")
+
+    def br(self):
+        """A line break; at most one empty line in a row."""
+        if self.out and self.out[-2:] != ["<br>", "<br>"]:
+            self.out.append("<br>")
+        self.space = True
+
+    def block(self):
+        """The start or end of a block (p, div, ...): a new line unless at one."""
+        if self.out and self.out[-1] != "<br>":
+            self.out.append("<br>")
+        self.space = True
+
+    def handle_starttag(self, tag, attrs):
+        if tag in NOTES_SKIP:
+            self.skip += 1
+        elif self.skip:
+            return
+        elif tag == "br":
+            self.br()
+        elif tag == "a":
+            if self.link is not None:
+                return  # no links inside links
+            href = unwrap_redirects(dict(attrs).get("href") or "")
+            self.link = bool(NOTES_HREF_RE.fullmatch(href)) and len(href) <= 2000
+            if self.link:
+                self.out.append(f'<a href="{href}">')
+                self.open.append("a")
+        elif tag in NOTES_BREAKS:
+            self.block()
+        elif tag in NOTES_TAGS:
+            self.out.append(f"<{NOTES_TAGS[tag]}>")
+            self.open.append(NOTES_TAGS[tag])
+
+    def handle_startendtag(self, tag, attrs):
+        if tag == "br" and not self.skip:
+            self.br()
+
+    def handle_endtag(self, tag):
+        if tag in NOTES_SKIP:
+            self.skip = max(0, self.skip - 1)
+            return
+        if self.skip:
+            return
+        if tag == "a":
+            written, self.link = self.link, None
+            if not written:
+                return
+        name = "a" if tag == "a" else NOTES_TAGS.get(tag)
+        if name and name in self.open:
+            while self.open:
+                top = self.open.pop()
+                self.out.append(f"</{top}>")
+                if top == "a":
+                    self.link = None
+                if top == name:
+                    break
+        elif tag in NOTES_BREAKS and tag != "br":
+            self.block()
+
+    def handle_data(self, data):
+        self.text(data)
+
+    def result(self):
+        self.close()
+        while self.open:
+            self.out.append(f"</{self.open.pop()}>")
+        while self.out and self.out[-1] == "<br>":
+            self.out.pop()
+        return "".join(self.out)
+
+
+def notes_html(description):
+    """The notes as safe StyledText: HTML descriptions keep links, bold,
+    italics, underline and lists; plain text is escaped with its addresses
+    made links. Line breaks in HTML count only when it has no break tags."""
+    text = description or ""
+    if not text.strip():
+        return ""
+    if not NOTES_HTML_RE.search(text):
+        lines = text.replace("\r\n", "\n").replace("\r", "\n")
+        lines = re.sub(r"\n{3,}", "\n\n", re.sub(r"[ \t]+\n", "\n", lines)).strip()
+        return notes_linkify(lines[:MAX_NOTES]).replace("\n", "<br>")
+    newlines = not re.search(r"(?i)<(?:br|p|div|li|tr)\b", text)
+    parser = NotesHTML(MAX_NOTES, newlines)
+    try:
+        parser.feed(text)
+        return parser.result()
+    except Exception:
+        return notes_linkify(notes_text(text)).replace("\n", "<br>")
+
+
 def attendee_list(people):
     """people: iterable of (name, response, is_self, is_organizer)."""
     out = []
@@ -856,6 +1015,7 @@ def event_base(props, emails, custom_patterns):
         "attendeeCount": len(attendees),
         "attendees": attendee_list(people),
         "notes": notes_text(description),
+        "notesHtml": notes_html(description),
         "link": link,
     }
 
@@ -1065,7 +1225,8 @@ def main(argv=None):
             if snap:
                 helpers = {"find_link": find_link, "add_authuser": add_authuser, "strip_html": strip_html,
                            "clip": clip, "to_ms": to_ms, "max_title": MAX_TITLE, "max_text": MAX_TEXT,
-                           "notes_text": notes_text, "attendee_list": attendee_list}
+                           "notes_text": notes_text, "notes_html": notes_html,
+                           "attendee_list": attendee_list}
                 try:
                     events.extend(e for e in google.convert(snap, email, name, helpers, custom, filters, LOCAL)
                                   if e["end"] > to_ms(window_start) and e["start"] < to_ms(window_end))

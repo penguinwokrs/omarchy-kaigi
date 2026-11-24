@@ -41,7 +41,9 @@ Kaigi uses Google user data only for features you see on your own desktop:
 - find the meeting link (for example Google Meet or Zoom) and open it when
   you click it, or at the start time if you turn on auto-join
 - show an event's location, description, and attendees when you open its
-  details in the popup
+  details in the popup. Links in the description open in your browser when
+  you click them; only bold, italics, underline, lists and http(s) links are
+  kept from its formatting, and images in it are never loaded
 - show desktop notifications on your computer when a meeting starts and ends
 - if you turn on hooks, run your own scripts on your computer when a meeting
   starts and ends, passing them the event's title, start and end time, meeting

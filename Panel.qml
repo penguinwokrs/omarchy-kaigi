@@ -517,7 +517,9 @@ Panel {
                     color: root.dim
                     text: entry.expanded ? Model.attendeeSummary(entry.event, strings.t("details.attendees"), strings.t("details.more"), 8) : ""
                   }
-                  // Notes, with each http(s) address a link that opens like a bookmark.
+                  // Notes as markup bin/kaigi-events made safe (links, bold, lists;
+                  // never images or styles), else the plain notes with their
+                  // addresses made links. A link opens like a bookmark.
                   PlainText {
                     id: notesText
                     width: parent.textWidth
@@ -528,7 +530,8 @@ Panel {
                     maximumLineCount: 12
                     font.pixelSize: Style.font.bodySmall
                     linkColor: root.foreground
-                    text: entry.expanded && entry.event.notes ? Model.notesHtml(entry.event.notes) : ""
+                    text: !entry.expanded ? "" : entry.event.notesHtml ? String(entry.event.notesHtml)
+                        : entry.event.notes ? Model.notesHtml(entry.event.notes) : ""
                     onLinkActivated: function(link) {
                       var url = Model.notesLink(link)
                       if (url && root.service && root.service.openUrl(url)) root.close()

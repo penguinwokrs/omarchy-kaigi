@@ -165,6 +165,7 @@ class AttendeeTests(unittest.TestCase):
                 .replace("PARTSTAT-NEEDS-ACTION", "PARTSTAT=NEEDS-ACTION").replace("CN-Ana", "CN=Ana"))
         [e] = run(text, dt.datetime(2026, 11, 16, tzinfo=TOKYO))
         self.assertEqual(e["notes"], "Agenda\nItem")
+        self.assertEqual(e["notesHtml"], "Agenda<br>Item")
         self.assertEqual(e["attendeeCount"], 2)
         self.assertEqual(e["attendees"], [
             {"name": "Ana", "response": "accepted", "self": False, "organizer": True},
@@ -232,6 +233,44 @@ class LinkTests(unittest.TestCase):
         self.assertEqual(me.notes_text('Agenda: <a href="https://meet.jit.si/x">join</a>.'),
                          "Agenda: https://meet.jit.si/x join .")
         self.assertEqual(self.link([("htmlNotes", me.strip_html(f'<a href="{redirect}">https://example.com/a</a>'))]), None)
+
+    def test_notes_html_keeps_links_and_simple_formatting(self):
+        h = me.notes_html
+        url = "https://docs.example.com/d?a=1&amp;b=2"
+        self.assertEqual(h(f'<a href="{url}">{url}</a>'),
+                         '<a href="https://docs.example.com/d?a=1&b=2">https://docs.example.com/d?a=1&amp;b=2</a>')
+        self.assertEqual(h('Agenda:<br><b>1.</b> intro <a href="https://meet.jit.si/x">参加する</a><br><br><br>end'),
+                         'Agenda:<br><b>1.</b> intro <a href="https://meet.jit.si/x">参加する</a><br><br>end')
+        self.assertEqual(h('<ul><li>one</li><li>two https://a.example/b.</li></ul>'),
+                         '<ul><li>one</li><li>two <a href="https://a.example/b">https://a.example/b</a>.</li></ul>')
+        self.assertEqual(h('<p>one</p><p>two</p><div>three</div>'), 'one<br>two<br>three')
+        redirect = "https://www.google.com/url?q=https%3A%2F%2Fexample.com%2Fa&amp;sa=D"
+        self.assertEqual(h(f'<a href="{redirect}">x</a>'), '<a href="https://example.com/a">x</a>')
+
+    def test_notes_html_lets_nothing_else_through(self):
+        h = me.notes_html
+        # No image (it would be fetched), font, colour, script or style; no attribute but href.
+        self.assertEqual(h('<img src="https://t.example/p.gif"><font color="red" size="7">big</font>'
+                           '<script>alert(1)</script><style>b{}</style> ok'), "big ok")
+        self.assertEqual(h('<a href="https://a.example/" onclick="x()" style="font-size:90px">t</a>'),
+                         '<a href="https://a.example/">t</a>')
+        for href in ("javascript:alert(1)", "file:///etc/passwd", "zoommtg://zoom.us/j/1",
+                     'https://a.example/"onmouseover="x', "https://a.example/<b>"):
+            self.assertNotIn("<a", h(f"<a href='{href}'>t</a> <b>x</b>"), href)
+        self.assertEqual(h('<a href="https://a.example/">a <a href="https://b.example/">b</a></a>'),
+                         '<a href="https://a.example/">a b</a>')
+        self.assertEqual(h("<b>unclosed <i>tags"), "<b>unclosed <i>tags</i></b>")
+        self.assertEqual(h("<br></b>stray</i> &lt;script&gt;"), "stray &lt;script&gt;")
+        self.assertLessEqual(len(h("<b>" + "x" * 5000 + "</b>")), me.MAX_NOTES + 10)
+
+    def test_notes_html_for_plain_text(self):
+        h = me.notes_html
+        self.assertEqual(h("line\nhttps://e.example/q?x=1&y=2 and <tag> a < b"),
+                         'line<br><a href="https://e.example/q?x=1&y=2">https://e.example/q?x=1&amp;y=2</a>'
+                         " and &lt;tag&gt; a &lt; b")
+        self.assertEqual(h("資料https://d.example/aです"), '資料<a href="https://d.example/a">https://d.example/a</a>です')
+        self.assertEqual(h("line1\nline2 <b>bold</b>"), "line1<br>line2 <b>bold</b>")
+        self.assertEqual(h(""), "")
 
     def test_html_description_through_event(self):
         text = cal(vevent(UID="h", SUMMARY="h", DTSTART="20261116T010000Z", DTEND="20261116T020000Z",

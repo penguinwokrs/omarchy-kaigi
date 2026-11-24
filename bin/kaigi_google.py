@@ -776,6 +776,7 @@ def convert(snapshot, account_email, cal_name, helpers, custom, filters, local):
                     (a.get("displayName") or a.get("email"), RESPONSE.get(a.get("responseStatus"), "pending"),
                      a.get("self"), a.get("organizer")) for a in attendees) if "attendee_list" in helpers else [],
                 "notes": helpers["notes_text"](description) if "notes_text" in helpers else "",
+                "notesHtml": helpers["notes_html"](description) if "notes_html" in helpers else "",
                 "link": link,
                 "start": to_ms(start),
                 "end": to_ms(end),
