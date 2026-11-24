@@ -460,8 +460,31 @@ def unwrap_redirects(text):
     return text
 
 
+def same_url(label, url):
+    """Whether a link's text just repeats its address (scheme, mailto: and a
+    trailing slash aside), as in the links Google Calendar makes of a URL."""
+    def bare(s):
+        return re.sub(r"(?i)^(?:https?://|mailto:)", "", s.strip()).rstrip("/")
+    return bool(label.strip()) and bare(label) == bare(url)
+
+
 def strip_html(text):
     text = re.sub(r"(?i)<br\s*/?>|</p>|</div>", "\n", text)
+
+    # The address goes before the link's text; a text that only repeats the
+    # address (or the target of a redirect) is not written a second time.
+    def anchor(m):
+        href, inner = m.group(1), m.group(2)
+        label = html.unescape(re.sub(r"<[^>]+>", "", inner))
+        target = html.unescape(href)
+        if same_url(label, target):
+            # mailto:a@b shows as a@b; a web address in full, scheme included.
+            return f" {href} " if re.match(r"(?i)https?://", target) else f" {inner} "
+        real = unwrap_redirects(target)
+        if real != target and same_url(label, real):
+            return f" {html.escape(real, quote=False)} "
+        return f" {href} {inner} "
+    text = re.sub(r"(?is)<a\s[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>", anchor, text)
     text = re.sub(r"(?i)<a\s[^>]*href=\"([^\"]+)\"[^>]*>", r" \1 ", text)
     text = re.sub(r"<[^>]+>", " ", text)
     return html.unescape(text)
@@ -740,7 +763,11 @@ MAX_ATTENDEES = 50
 
 
 def notes_text(description):
-    text = strip_html(description) if "<" in (description or "") else (description or "")
+    text = description or ""
+    if "<" in text:
+        # Removing the markup leaves spaces around links and tags; text typed
+        # without markup keeps its own spacing.
+        text = re.sub(r"(?m)^[ \t]+", "", re.sub(r"[ \t]{2,}", " ", strip_html(text)))
     text = re.sub(r"[ \t]+\n", "\n", text.replace("\r\n", "\n").replace("\r", "\n"))
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
     return clip(text, MAX_NOTES)

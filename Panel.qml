@@ -517,14 +517,28 @@ Panel {
                     color: root.dim
                     text: entry.expanded ? Model.attendeeSummary(entry.event, strings.t("details.attendees"), strings.t("details.more"), 8) : ""
                   }
+                  // Notes, with each http(s) address a link that opens like a bookmark.
                   PlainText {
+                    id: notesText
                     width: parent.textWidth
                     visible: text !== ""
+                    textFormat: Text.StyledText
                     wrapMode: Text.Wrap
                     elide: Text.ElideRight
                     maximumLineCount: 12
                     font.pixelSize: Style.font.bodySmall
-                    text: entry.expanded ? String(entry.event.notes || "") : ""
+                    linkColor: root.foreground
+                    text: entry.expanded && entry.event.notes ? Model.notesHtml(entry.event.notes) : ""
+                    onLinkActivated: function(link) {
+                      var url = Model.notesLink(link)
+                      if (url && root.service && root.service.openUrl(url)) root.close()
+                    }
+
+                    MouseArea {
+                      anchors.fill: parent
+                      acceptedButtons: Qt.NoButton
+                      cursorShape: notesText.hoveredLink ? Qt.PointingHandCursor : Qt.ArrowCursor
+                    }
                   }
                   PlainText {
                     width: parent.textWidth

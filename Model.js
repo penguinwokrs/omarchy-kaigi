@@ -649,6 +649,49 @@ function plainNotificationText(text) {
   return String(text || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
 }
 
+// An event's notes as StyledText for the details: the text escaped, line
+// breaks kept, and each http(s) address a link (the popup opens it with
+// openUrl). Addresses are ASCII, so text written right after one is not taken
+// into it; trailing punctuation and an unmatched ")" stay outside.
+// A function so each call gets a regex of its own (a literal, since Qt's JS
+// engine mangles one rebuilt from .source).
+function notesUrlRegex() { return /https?:\/\/[A-Za-z0-9\-._~:\/?#\[\]@!$&*+,;=%()]+/g }
+
+function escapeHtml(text) {
+  return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;")
+}
+
+function notesUrlEnd(url) {
+  for (;;) {
+    var last = url.charAt(url.length - 1)
+    if (".,;:!?".indexOf(last) >= 0) url = url.slice(0, -1)
+    else if (last === ")" && (url.match(/\(/g) || []).length < (url.match(/\)/g) || []).length) url = url.slice(0, -1)
+    else return url
+  }
+}
+
+function notesHtml(text) {
+  text = String(text || "")
+  var out = "", last = 0, m
+  var rx = notesUrlRegex()
+  while ((m = rx.exec(text)) !== null) {
+    var url = notesUrlEnd(m[0])
+    if (url.length <= "https://".length) continue
+    // The href stays as written: Qt hands it back without decoding entities,
+    // and the regex has no quote, angle bracket or space to break out with.
+    out += escapeHtml(text.slice(last, m.index)) + '<a href="' + url + '">' + escapeHtml(url) + "</a>"
+    last = m.index + url.length
+    rx.lastIndex = last
+  }
+  return (out + escapeHtml(text.slice(last))).replace(/\n/g, "<br>")
+}
+
+// The address a notes link may open: http(s) only.
+function notesLink(link) {
+  link = String(link || "")
+  return /^https?:\/\/[^\s"<>]+$/.test(link) && launchableUrl(link) ? link : ""
+}
+
 // ---- Google helper requests -------------------------------------------------
 //
 // Service.qml runs one bin/kaigi-google command at a time; these keep the
@@ -717,6 +760,8 @@ if (typeof module !== "undefined") {
     APP_NAMES: APP_NAMES,
     APP_SCHEMES: APP_SCHEMES,
     plainNotificationText: plainNotificationText,
+    notesHtml: notesHtml,
+    notesLink: notesLink,
     isOngoing: isOngoing
   }
 }

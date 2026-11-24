@@ -220,6 +220,19 @@ class LinkTests(unittest.TestCase):
         self.assertEqual(self.link([("notes", "https://intra.example/rooms/7")], custom=[r"https://intra\.example/rooms/\d+"])["service"], "other")
         self.assertIsNone(self.link([("notes", "no links here")]))
 
+    def test_notes_write_a_linked_address_once(self):
+        # Google Calendar makes a link of a pasted URL: <a href="URL">URL</a>.
+        url = "https://docs.example.com/d/abc?x=1&amp;y=2"
+        self.assertEqual(me.notes_text(f'<a href="{url}">{url}</a>'), "https://docs.example.com/d/abc?x=1&y=2")
+        self.assertEqual(me.notes_text('<a href="https://zoom.us/j/1">zoom.us/j/1/</a>'), "https://zoom.us/j/1")
+        redirect = "https://www.google.com/url?q=https%3A%2F%2Fexample.com%2Fa&amp;sa=D"
+        self.assertEqual(me.notes_text(f'<a href="{redirect}">https://example.com/a</a>'), "https://example.com/a")
+        self.assertEqual(me.notes_text('<a href="mailto:ana@example.com">ana@example.com</a>'), "ana@example.com")
+        # A link with words of its own keeps both, address first as before.
+        self.assertEqual(me.notes_text('Agenda: <a href="https://meet.jit.si/x">join</a>.'),
+                         "Agenda: https://meet.jit.si/x join .")
+        self.assertEqual(self.link([("htmlNotes", me.strip_html(f'<a href="{redirect}">https://example.com/a</a>'))]), None)
+
     def test_html_description_through_event(self):
         text = cal(vevent(UID="h", SUMMARY="h", DTSTART="20261116T010000Z", DTEND="20261116T020000Z",
                           DESCRIPTION='<a href="https://meet.jit.si/Room">Join</a>'))

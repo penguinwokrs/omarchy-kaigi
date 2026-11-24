@@ -356,3 +356,20 @@ test("browserArgv puts the URL where Exec takes it, and the profile only for Chr
   assert.equal(M.browserArgv({ exec: [""], urlAt: 0 }, url, ""), null)
   assert.equal(M.browserArgv(chrome, "javascript:alert(1)", ""), null)
 })
+
+test("notesHtml makes links of http(s) addresses and escapes the rest", () => {
+  assert.equal(M.notesHtml("See https://a.example/x?a=1&b=2. Then <b>bold</b>\nnext"),
+    'See <a href="https://a.example/x?a=1&b=2">https://a.example/x?a=1&amp;b=2</a>. Then &lt;b&gt;bold&lt;/b&gt;<br>next')
+  assert.equal(M.notesHtml("(https://w.example/A_(b))"), '(<a href="https://w.example/A_(b)">https://w.example/A_(b)</a>)')
+  assert.equal(M.notesHtml("資料https://d.example/aです"), '資料<a href="https://d.example/a">https://d.example/a</a>です')
+  assert.equal(M.notesHtml('x "https://e.example/" y'), 'x &quot;<a href="https://e.example/">https://e.example/</a>&quot; y')
+  assert.equal(M.notesHtml("ftp://f.example/ and javascript:alert(1)"), "ftp://f.example/ and javascript:alert(1)")
+  assert.equal(M.notesHtml("https:// alone"), "https:// alone")
+  assert.equal(M.notesHtml(""), "")
+})
+
+test("notesLink opens http(s) only", () => {
+  assert.equal(M.notesLink("https://a.example/x?a=1&b=2"), "https://a.example/x?a=1&b=2")
+  for (const bad of ["javascript:alert(1)", "file:///etc/passwd", "zoommtg://zoom.us/join", "https://a b", ""])
+    assert.equal(M.notesLink(bad), "")
+})
