@@ -57,6 +57,25 @@ CONSOLE_URL = "https://console.cloud.google.com/apis/credentials"
 TIMEOUT = 15
 MAX_RESPONSE = 10 * 1024 * 1024
 MAX_PAGES = 10
+# What one account's download may read in all, across every page of every
+# calendar: shared calendars are written by other people, so their size is
+# not the user's to choose. Each response is read only up to what is left,
+# and items are kept only up to what is left, so nothing past the budget is
+# accumulated. A calendar keeps its first MAX_CALENDAR_ITEMS events (by start
+# time); going over the account's budget is an error, and the last snapshot
+# is shown instead.
+MAX_DOWNLOAD_BYTES = 16 * 1024 * 1024
+MAX_DOWNLOAD_ITEMS = 5000
+MAX_CALENDAR_ITEMS = 1000
+MAX_CALENDARS = 50
+MAX_CALENDAR_LIST = 1000
+MAX_CACHE_BYTES = 2 * MAX_DOWNLOAD_BYTES
+# Notes are read up to MAX_RAW_TEXT each and MAX_NOTES_TEXT in all per
+# account (HTML parsing and the link search are the costly part); past that,
+# events keep their title, time and conference link but not their notes.
+MAX_RAW_TEXT = 16 * 1024
+MAX_NOTES_TEXT = 1024 * 1024
+TOO_MUCH = f"calendar data over {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB; turn off a busy calendar"
 SECRET_SERVICE = "kaigi-google"
 
 
@@ -85,9 +104,12 @@ def write_private(path, text):
     os.replace(tmp, path)
 
 
-def read_json(path, default):
+def read_json(path, default, max_bytes=None):
     try:
         with open(path, encoding="utf-8") as fh:
+            if max_bytes is not None:
+                text = fh.read(max_bytes + 1)
+                return json.loads(text) if len(text) <= max_bytes else default
             return json.load(fh)
     except (OSError, ValueError):
         return default
@@ -98,7 +120,10 @@ def read_json(path, default):
 
 
 class Http:
-    def request(self, method, url, data=None, headers=None):
+    """received: bytes of the last response, for the download budget."""
+    received = 0
+
+    def request(self, method, url, data=None, headers=None, limit=MAX_RESPONSE):
         body = None
         headers = dict(headers or {})
         headers.setdefault("User-Agent", "omarchy-kaigi")
@@ -108,18 +133,19 @@ class Http:
         req = urllib.request.Request(url, data=body, method=method, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-                raw = resp.read(MAX_RESPONSE + 1)
+                raw = resp.read(limit + 1)
                 status = resp.status
         except urllib.error.HTTPError as exc:
-            raw = exc.read(MAX_RESPONSE + 1)
+            raw = exc.read(limit + 1)
             status = exc.code
-        if len(raw) > MAX_RESPONSE:
+        self.received = len(raw)
+        if len(raw) > limit:
             raise GoogleError("response too large")
         try:
             payload = json.loads(raw.decode("utf-8")) if raw else {}
         except ValueError:
             payload = {}
-        return status, payload
+        return status, payload if isinstance(payload, dict) else {}
 
 
 # --------------------------------------------------------------------------
@@ -565,9 +591,34 @@ def access_token(account, http_client, secrets_store, client_path=CLIENT_PATH):
     return tok["access_token"]
 
 
-def api_get(http_client, token, path, params):
-    status, payload = http_client.request("GET", f"{API}{path}?{urllib.parse.urlencode(params)}",
-                                          headers={"Authorization": f"Bearer {token}"})
+class Budget:
+    """What is left of one account's download: bytes of API responses and
+    items kept."""
+
+    def __init__(self):
+        self.bytes = MAX_DOWNLOAD_BYTES
+        self.items = MAX_DOWNLOAD_ITEMS
+
+    def take(self, items, room):
+        """The items to keep from one page, given room for this list."""
+        n = min(len(items), room)
+        if n > self.items:
+            raise GoogleError(f"more than {MAX_DOWNLOAD_ITEMS} calendar events; turn off a busy calendar")
+        self.items -= n
+        return items[:n]
+
+
+def api_get(http_client, token, path, params, budget=None):
+    budget = budget or Budget()
+    if budget.bytes <= 0:
+        raise GoogleError(TOO_MUCH)
+    limit = min(MAX_RESPONSE, budget.bytes)
+    try:
+        status, payload = http_client.request("GET", f"{API}{path}?{urllib.parse.urlencode(params)}",
+                                              headers={"Authorization": f"Bearer {token}"}, limit=limit)
+    except GoogleError as exc:
+        raise GoogleError(TOO_MUCH) if limit < MAX_RESPONSE else exc
+    budget.bytes -= max(0, int(getattr(http_client, "received", 0) or 0))
     if status == 401:
         raise AuthRequired("Google rejected the access token")
     if status != 200:
@@ -582,15 +633,16 @@ def rfc3339(d):
 
 def download(account, cal_cfg, window_start, window_end, http_client, secrets_store, client_path=CLIENT_PATH):
     token = access_token(account, http_client, secrets_store, client_path)
+    budget = Budget()
     entries, page = [], None
     for _ in range(MAX_PAGES):
         params = {"maxResults": 250}
         if page:
             params["pageToken"] = page
-        doc = api_get(http_client, token, "/users/me/calendarList", params)
-        entries.extend(doc.get("items", []))
+        doc = api_get(http_client, token, "/users/me/calendarList", params, budget)
+        entries.extend(list_items(doc)[:MAX_CALENDAR_LIST - len(entries)])
         page = doc.get("nextPageToken")
-        if not page:
+        if not page or len(entries) >= MAX_CALENDAR_LIST:
             break
     ids = chosen_ids(entries, cal_cfg)
     chosen = [e for e in entries if str(e.get("id", "")) in ids]
@@ -601,8 +653,8 @@ def download(account, cal_cfg, window_start, window_end, http_client, secrets_st
                              "summary": str(e.get("summaryOverride") or e.get("summary") or e.get("id", ""))[:80],
                              "color": str(e.get("backgroundColor", ""))[:16],
                              "googleSelected": bool(e.get("selected")), "primary": bool(e.get("primary"))}
-                            for e in entries[:100]]}
-    for cal in chosen[:50]:
+                            for e in entries[:100] if isinstance(e, dict)]}
+    for cal in chosen[:MAX_CALENDARS]:
         cid = str(cal.get("id", ""))
         out["calendars"].append({"id": cid, "summary": str(cal.get("summaryOverride") or cal.get("summary") or cid)[:80],
                                  "color": str(cal.get("backgroundColor", ""))[:16], "primary": bool(cal.get("primary"))})
@@ -612,13 +664,19 @@ def download(account, cal_cfg, window_start, window_end, http_client, secrets_st
                       "orderBy": "startTime", "maxResults": 250}
             if page:
                 params["pageToken"] = page
-            doc = api_get(http_client, token, f"/calendars/{urllib.parse.quote(cid, safe='')}/events", params)
-            items.extend(doc.get("items", []))
+            doc = api_get(http_client, token, f"/calendars/{urllib.parse.quote(cid, safe='')}/events", params, budget)
+            items.extend(budget.take(list_items(doc), MAX_CALENDAR_ITEMS - len(items)))
             page = doc.get("nextPageToken")
-            if not page:
+            # Events come by start time, so the first ones are the ones kept.
+            if not page or len(items) >= MAX_CALENDAR_ITEMS:
                 break
-        out["events"][cid] = items[:1000]
+        out["events"][cid] = items
     return out
+
+
+def list_items(doc):
+    items = doc.get("items") if isinstance(doc, dict) else None
+    return [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
 
 
 def selection(cal_cfg):
@@ -678,7 +736,7 @@ def load(account, cal_cfg, window_start, window_end, max_age, force,
     http_client = http_client or Http()
     secrets_store = secrets_store or Secrets()
     path = os.path.join(cache_dir, cache_name(account))
-    cached = read_json(path, None)
+    cached = read_json(path, None, MAX_CACHE_BYTES)
     covers = (isinstance(cached, dict) and cached.get("windowStart") == rfc3339(window_start)
               and cached.get("windowEnd") == rfc3339(window_end)
               and cached.get("selectionKey") == selection_key(cal_cfg))
@@ -732,6 +790,7 @@ def convert(snapshot, account_email, cal_name, helpers, custom, filters, local):
     """helpers: dict with find_link, add_authuser, strip_html, clip, to_ms, max_title, max_text."""
     clip, to_ms = helpers["clip"], helpers["to_ms"]
     out = []
+    notes_left = MAX_NOTES_TEXT
     for cal in snapshot.get("calendars", []):
         for item in snapshot.get("events", {}).get(cal["id"], []):
             if not isinstance(item, dict) or item.get("eventType") == "workingLocation":
@@ -752,8 +811,11 @@ def convert(snapshot, account_email, cal_name, helpers, custom, filters, local):
                     participation = RESPONSE.get(me.get("responseStatus"), "pending")
                 elif not (item.get("organizer") or {}).get("self"):
                     participation = "unknown"
-            description = str(item.get("description") or "")
-            location = str(item.get("location") or "")
+            description = str(item.get("description") or "")[:MAX_RAW_TEXT]
+            if len(description) > notes_left:
+                description, notes_left = "", 0
+            notes_left -= len(description)
+            location = str(item.get("location") or "")[:MAX_RAW_TEXT]
             fields = [("conference", conference_uri(item)), ("location", location), ("notes", description)]
             if "<" in description:
                 fields.append(("htmlNotes", helpers["strip_html"](description)))

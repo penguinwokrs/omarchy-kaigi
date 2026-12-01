@@ -67,7 +67,14 @@ class FakeGoogle:
         self.refresh_ok = refresh_ok
         self.verifier = None
 
-    def request(self, method, url, data=None, headers=None):
+    def request(self, method, url, data=None, headers=None, limit=g.MAX_RESPONSE):
+        status, payload = self.answer(method, url, data, headers)
+        self.received = len(json.dumps(payload).encode())
+        if self.received > limit:
+            raise g.GoogleError("response too large")
+        return status, payload
+
+    def answer(self, method, url, data=None, headers=None):
         self.calls.append((method, url, data))
         if url == g.TOKEN_URL:
             if data["grant_type"] == "authorization_code":
@@ -483,6 +490,79 @@ class FetchTests(unittest.TestCase):
         self.assertEqual(err.code, "auth_required")
 
 
+class PagingGoogle(FakeGoogle):
+    """Every calendar has endless pages of 250 events, each pad bytes long."""
+
+    def __init__(self, pad=100):
+        super().__init__()
+        self.pad = pad
+
+    def answer(self, method, url, data=None, headers=None):
+        if "/events?" not in url:
+            return super().answer(method, url, data, headers)
+        self.calls.append((method, url, data))
+        return 200, {"items": [{"id": str(i), "summary": "x" * self.pad,
+                                "start": {"dateTime": "2026-11-16T10:00:00+09:00"},
+                                "end": {"dateTime": "2026-11-16T11:00:00+09:00"}} for i in range(250)],
+                     "nextPageToken": "more"}
+
+
+class BudgetTests(unittest.TestCase):
+    """Shared calendars are written by other people: what one download reads
+    and keeps is bounded across every page of every calendar."""
+
+    load = FetchTests.load
+
+    def setUp(self):
+        FetchTests.setUp(self)
+        self.saved = (g.MAX_DOWNLOAD_BYTES, g.MAX_DOWNLOAD_ITEMS)
+
+    def tearDown(self):
+        g.MAX_DOWNLOAD_BYTES, g.MAX_DOWNLOAD_ITEMS = self.saved
+        FetchTests.tearDown(self)
+
+    def event_calls(self, fake):
+        return [u for m, u, d in fake.calls if "/events?" in u]
+
+    def test_a_calendar_stops_paging_at_its_item_limit(self):
+        fake = PagingGoogle()
+        snap, err = self.load(fake)
+        self.assertIsNone(err)
+        for cid in ("me@example.com", "team@group.calendar.google.com"):
+            self.assertEqual(len(snap["events"][cid]), g.MAX_CALENDAR_ITEMS)
+        # 1000 events are 4 pages of 250: no fifth page is asked for.
+        self.assertEqual(len(self.event_calls(fake)), 2 * 4)
+
+    def test_the_account_item_budget_stops_the_download(self):
+        self.load(FakeGoogle())  # a snapshot to fall back on
+        g.MAX_DOWNLOAD_ITEMS = 1500
+        fake = PagingGoogle()
+        snap, err = self.load(fake, force=True)
+        self.assertIsInstance(err, g.GoogleError)
+        self.assertIn("1500 calendar events", str(err))
+        self.assertIsNotNone(snap)  # the last snapshot, not a partial one
+        self.assertEqual(snap["events"]["me@example.com"], [])
+        # 1000 from the first calendar, 500 more from the second, then the
+        # page that would go over is not kept.
+        self.assertEqual(len(self.event_calls(fake)), 4 + 3)
+
+    def test_the_account_byte_budget_bounds_each_read(self):
+        g.MAX_DOWNLOAD_BYTES = 200 * 1024
+        fake = PagingGoogle(pad=200)  # about 75 KB a page
+        snap, err = self.load(fake)
+        self.assertIsNone(snap)
+        self.assertIn("calendar data over", str(err))
+        # The read that would go over is refused, not accumulated: 2 pages fit.
+        self.assertEqual(len(self.event_calls(fake)), 3)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, g.cache_name("default"))))
+
+    def test_an_oversized_cache_is_not_read(self):
+        path = os.path.join(self.tmp.name, g.cache_name("default"))
+        with open(path, "w") as fh:
+            fh.write(" " * (g.MAX_CACHE_BYTES + 1))
+        self.assertIsNone(g.read_json(path, None, g.MAX_CACHE_BYTES))
+
+
 class ConvertTests(unittest.TestCase):
     helpers = {"find_link": me.find_link, "add_authuser": me.add_authuser, "strip_html": me.strip_html,
                "clip": me.clip, "to_ms": me.to_ms, "max_title": 300, "max_text": 4000,
@@ -492,6 +572,21 @@ class ConvertTests(unittest.TestCase):
         snap = {"calendars": [{"id": "me@example.com", "summary": "Me", "color": "#4285f4"}],
                 "events": {"me@example.com": items}}
         return g.convert(snap, "me@example.com", "Google", self.helpers, [], [re.compile(f) for f in filters], TOKYO)
+
+    def test_notes_are_read_only_up_to_the_account_budget(self):
+        saved = g.MAX_NOTES_TEXT
+        g.MAX_NOTES_TEXT = 150
+        try:
+            base = {"start": {"dateTime": "2026-11-16T10:00:00+09:00"}, "end": {"dateTime": "2026-11-16T10:30:00+09:00"},
+                    "description": "https://zoom.us/j/1 " + "x" * 80,
+                    "conferenceData": {"entryPoints": [{"entryPointType": "video", "uri": "https://meet.google.com/abc-defg-hij"}]}}
+            got = self.convert([dict(base, id="a", summary="first"), dict(base, id="b", summary="second")])
+        finally:
+            g.MAX_NOTES_TEXT = saved
+        self.assertTrue(got[0]["notes"])
+        # Past the budget: still listed, with its conference link, without notes.
+        self.assertEqual(got[1]["notes"], "")
+        self.assertEqual(got[1]["link"]["service"], "meet")
 
     def test_mapping(self):
         base = {"start": {"dateTime": "2026-11-16T10:00:00+09:00"}, "end": {"dateTime": "2026-11-16T10:30:00+09:00"}}

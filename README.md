@@ -335,6 +335,14 @@ browser is the Chrome (or Chromium) whose profiles Kaigi reads.
   `bin/services.json`. It also checks which
   meeting-app URL schemes (`zoommtg`, …) have a handler and which browsers
   are installed. It prints JSON.
+- Calendars shared with you and subscribed feeds are written by other people,
+  so what one refresh may cost is bounded as a whole. A Google account reads
+  at most 16 MB and keeps at most 5,000 events, 1,000 per calendar. A feed is
+  read up to 20 MB, with fixed budgets for its components, properties,
+  recurrence work and events. Notes are read up to 16 KB each and 1 MB per
+  account or feed; events past that are listed without their notes.
+- Past a limit, reading stops. A Google account shows an error and its last
+  saved events. A feed shows the part already read and an error.
 - `Service.qml` runs once per shell. It polls the helper every minute and
   checks for due actions every 5 s. Before it notifies or joins, it records the
   action in `~/.local/state/kaigi/fired.json`. Because of that, multiple

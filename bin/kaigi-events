@@ -23,6 +23,7 @@ import datetime as dt
 import hashlib
 import html
 import html.parser
+import io
 import json
 import os
 import re
@@ -47,6 +48,20 @@ MAX_TITLE = 300
 MAX_TEXT = 4000
 MAX_EVENTS = 500
 MAX_INSTANCES_PER_RULE = 100000
+# A subscribed feed is written by someone else, so besides its size, what one
+# feed may cost is bounded as a whole (FeedBudget): the components read from
+# it, the recurrence work spent expanding all of its rules, and the events
+# built from it. When one runs out, that work stops and the feed reports that
+# only part of it was read.
+MAX_FEED_COMPONENTS = 50000
+MAX_FEED_PROPERTIES = 500000
+MAX_FEED_RECURRENCE_WORK = 500000
+MAX_FEED_RESULTS = 2000
+MAX_FEED_TEXT = 1024 * 1024
+# A property's text is read only this far (titles, notes and links are
+# clipped to far less), and a property's name and parameters this far.
+MAX_RAW_TEXT = 16 * 1024
+MAX_PROPERTY_HEAD = 4096
 
 UTC = dt.timezone.utc
 
@@ -111,8 +126,19 @@ def resolve_tz(tzid):
 
 
 def unfold(text):
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
-    return re.sub(r"\n[ \t]", "", text).split("\n")
+    """Yield the content lines, folded lines joined, one at a time."""
+    parts = []
+    for raw in io.StringIO(text.replace("\r\n", "\n").replace("\r", "\n")):
+        if raw.endswith("\n"):
+            raw = raw[:-1]
+        if parts and raw[:1] in (" ", "\t"):
+            parts.append(raw[1:])
+            continue
+        if parts:
+            yield "".join(parts)
+        parts = [raw]
+    if parts:
+        yield "".join(parts)
 
 
 def split_property(line):
@@ -125,6 +151,8 @@ def split_property(line):
         elif c == ":" and not quoted:
             break
         i += 1
+        if i > MAX_PROPERTY_HEAD:
+            return "", {}, ""
     head, value = line[:i], line[i + 1:]
     parts, buf, quoted = [], "", False
     for c in head:
@@ -146,28 +174,46 @@ def split_property(line):
     return name, params, value
 
 
+ESCAPED = re.compile(r"\\(.)", re.S)
+
+
 def unescape_text(value):
-    out, i = [], 0
-    while i < len(value):
-        c = value[i]
-        if c == "\\" and i + 1 < len(value):
-            nxt = value[i + 1]
-            out.append("\n" if nxt in "nN" else nxt)
-            i += 2
-            continue
-        out.append(c)
-        i += 1
-    return "".join(out)
+    return ESCAPED.sub(lambda m: "\n" if m.group(1) in "nN" else m.group(1), value)
 
 
-def parse_components(text):
+class FeedBudget:
+    """What is left of one feed's budget (see MAX_FEED_COMPONENTS)."""
+
+    def __init__(self):
+        self.components = MAX_FEED_COMPONENTS
+        self.properties = MAX_FEED_PROPERTIES
+        self.text = MAX_FEED_TEXT
+        self.work = MAX_FEED_RECURRENCE_WORK
+        self.results = MAX_FEED_RESULTS
+        self.exhausted = False
+
+    def spend(self, kind, n=1):
+        """Take n from the budget; False (and nothing taken) once it is spent."""
+        left = getattr(self, kind)
+        if n > left:
+            setattr(self, kind, 0)
+            self.exhausted = True
+            return False
+        setattr(self, kind, left - n)
+        return True
+
+
+def parse_components(text, budget=None):
     """Return a list of VEVENT dicts: {NAME: [(params, value), ...]}."""
+    budget = budget or FeedBudget()
     events, stack = [], []
     for line in unfold(text):
         if not line:
             continue
         name, params, value = split_property(line)
         if name == "BEGIN":
+            if not budget.spend("components"):
+                break
             stack.append((value.upper(), {}))
             continue
         if name == "END":
@@ -176,7 +222,11 @@ def parse_components(text):
                 if kind == "VEVENT":
                     events.append(props)
             continue
-        if stack:
+        # Only an event's own properties are kept (not those of a VALARM in
+        # it, nor of the calendar or its time zones).
+        if stack and stack[-1][0] == "VEVENT":
+            if not budget.spend("properties"):
+                break
             stack[-1][1].setdefault(name, []).append((params, value))
     return events
 
@@ -312,8 +362,11 @@ def apply_setpos(dates, rule):
     return sorted(set(out))
 
 
-def expand_rrule(start, is_date, rule, window_start, window_end):
-    """Yield aware datetimes of occurrences (including DTSTART) up to window_end."""
+def expand_rrule(start, is_date, rule, window_start, window_end, budget=None):
+    """Yield aware datetimes of occurrences (including DTSTART) up to window_end,
+    spending the feed's recurrence work (one per period, one per candidate
+    day); expansion stops when the budget runs out."""
+    budget = budget or FeedBudget()
     freq = rule.get("FREQ", "").upper()
     if freq not in ("DAILY", "WEEKLY", "MONTHLY", "YEARLY"):
         yield start
@@ -357,6 +410,8 @@ def expand_rrule(start, is_date, rule, window_start, window_end):
     week_anchor = start_date - dt.timedelta(days=(start_date.weekday() - wkst) % 7)
     while loops < MAX_INSTANCES_PER_RULE:
         loops += 1
+        if not budget.spend("work"):
+            return
         if freq == "DAILY":
             day = start_date + dt.timedelta(days=period * interval)
             cands = [day]
@@ -387,6 +442,8 @@ def expand_rrule(start, is_date, rule, window_start, window_end):
             cands = []
             if not bymonth and byday and any(o is not None for o, _ in byday) and not rule.get("BYMONTHDAY"):
                 # BYDAY ordinals count within the year.
+                if not budget.spend("work", 366 * len(byday)):
+                    return
                 for ordinal, weekday in byday:
                     all_days = [dt.date(y, 1, 1) + dt.timedelta(days=i) for i in range(366 if calmod.isleap(y) else 365)]
                     matches = [d for d in all_days if d.weekday() == weekday]
@@ -403,6 +460,8 @@ def expand_rrule(start, is_date, rule, window_start, window_end):
             cands = apply_setpos(cands, rule)
             first_day = dt.date(y, 1, 1)
 
+        if not budget.spend("work", len(cands)):
+            return
         for day in cands:
             if day < start_date:
                 continue
@@ -713,7 +772,7 @@ def fetch(url, max_age, force):
     fresh = os.path.exists(path) and (time.time() - os.path.getmtime(path)) < max_age
     if fresh and not force:
         with open(path, encoding="utf-8", errors="replace") as fh:
-            return fh.read(), None
+            return fh.read(MAX_FEED_BYTES), None
     if url.startswith("webcal://"):
         url = "https://" + url[len("webcal://"):]
     if not url.startswith("https://"):
@@ -926,7 +985,11 @@ def notes_html(description):
     newlines = not re.search(r"(?i)<(?:br|p|div|li|tr)\b", text)
     parser = NotesHTML(MAX_NOTES, newlines)
     try:
-        parser.feed(text)
+        # In pieces, to stop once the notes are full.
+        for i in range(0, len(text), 2048):
+            parser.feed(text[i:i + 2048])
+            if parser.left <= 0:
+                break
         return parser.result()
     except Exception:
         return notes_linkify(notes_text(text)).replace("\n", "<br>")
@@ -965,14 +1028,15 @@ def pending_auto_join_map(cal):
     return {str(k)[:200]: v for k, v in list(value.items())[:100] if isinstance(v, bool)}
 
 
-def event_base(props, emails, custom_patterns):
+def event_base(props, emails, custom_patterns, notes=True):
+    """notes=False leaves the description out (the feed's text budget is spent)."""
     def text(name):
         p, v = first(props, name)
-        return unescape_text(v) if v is not None else ""
+        return unescape_text(v[:MAX_RAW_TEXT]) if v is not None else ""
 
     title = " ".join(text("SUMMARY").split()) or ""
     location = text("LOCATION")
-    description = text("DESCRIPTION")
+    description = text("DESCRIPTION") if notes else ""
     url = text("URL")
     conference = text("X-GOOGLE-CONFERENCE")
     status = (text("STATUS") or "CONFIRMED").upper()
@@ -1024,8 +1088,11 @@ def to_ms(d):
     return int(d.timestamp() * 1000)
 
 
-def collect(text, cal_name, emails, custom_patterns, title_filters, window_start, window_end):
-    events = parse_components(text)
+def collect(text, cal_name, emails, custom_patterns, title_filters, window_start, window_end, budget=None):
+    """The feed's events in the window. budget (a FeedBudget) bounds the whole
+    feed; budget.exhausted tells that only part of it was read."""
+    budget = budget or FeedBudget()
+    events = parse_components(text, budget)
     masters, overrides = [], {}
     for props in events:
         if "RECURRENCE-ID" in props:
@@ -1041,13 +1108,26 @@ def collect(text, cal_name, emails, custom_patterns, title_filters, window_start
 
     out = []
 
+    bases = {}  # id(props) -> its event_base, or None when filtered out
+
     def emit(props, start, is_date, duration, uid, rid_ms=None):
         end = start + duration
         if end <= window_start or start >= window_end:
             return
-        base = event_base(props, emails, custom_patterns)
-        if any(rx.search(base["title"]) for rx in title_filters):
+        if not budget.spend("results"):
             return
+        # Built once per component: every occurrence of a rule shares it.
+        if id(props) not in bases:
+            # Notes are the costly part (HTML parsing, link search), so the
+            # feed's notes are read only up to MAX_FEED_TEXT in all.
+            notes = budget.spend("text", len((first(props, "DESCRIPTION")[1] or "")[:MAX_RAW_TEXT]))
+            b = event_base(props, emails, custom_patterns, notes)
+            bases[id(props)] = None if any(rx.search(b["title"]) for rx in title_filters) else b
+        if bases[id(props)] is None:
+            return
+        base = dict(bases[id(props)])
+        if base["link"]:
+            base["link"] = dict(base["link"])
         p, lm = first(props, "LAST-MODIFIED")
         ident = f"{uid}|{rid_ms if rid_ms is not None else to_ms(start)}"
         base.update({
@@ -1079,6 +1159,8 @@ def collect(text, cal_name, emails, custom_patterns, title_filters, window_start
         return start, is_date, duration
 
     for props in masters:
+        if not budget.results:
+            break
         try:
             t = timing(props)
         except ValueError:
@@ -1093,11 +1175,16 @@ def collect(text, cal_name, emails, custom_patterns, title_filters, window_start
         if rv is None and "RDATE" not in props:
             emit(props, start, is_date, duration, uid)
             continue
+        # EXDATE and RDATE lists are recurrence work too, one per value.
+        if not budget.spend("work", sum(v.count(",") + 1 for name in ("EXDATE", "RDATE")
+                                        for _, v in props.get(name, []))):
+            continue
         exdates = set()
         for xp, xv in props.get("EXDATE", []):
             for d, d_is_date in parse_dt_list(xp, xv):
                 exdates.add(d.date() if d_is_date else to_ms(d))
-        starts = list(expand_rrule(start, is_date, parse_rrule(rv), window_start - duration, window_end)) if rv else [start]
+        starts = list(expand_rrule(start, is_date, parse_rrule(rv), window_start - duration, window_end, budget)) \
+            if rv else [start]
         for xp, xv in props.get("RDATE", []):
             for d, _ in parse_dt_list(xp, xv):
                 if d.tzinfo is not None and start.tzinfo is not None and not xp.get("TZID") and not xv.strip().endswith("Z"):
@@ -1256,14 +1343,18 @@ def main(argv=None):
         if err:
             result["errors"].append({"calendar": name, "message": err})
         if text:
+            budget = FeedBudget()
             try:
-                for ev in collect(text, name, emails, custom, filters, window_start, window_end):
+                for ev in collect(text, name, emails, custom, filters, window_start, window_end, budget):
                     ev["color"] = clip(str(cal.get("color", "")), 16)
                     ev["browserProfile"] = profile
                     ev["autoJoinPending"] = pending_auto_join(cal)
                     events.append(ev)
             except Exception as exc:  # a malformed feed must not take down the others
                 result["errors"].append({"calendar": name, "message": f"parse failed ({type(exc).__name__})"})
+            if budget.exhausted:
+                result["errors"].append({"calendar": name, "message": "feed is too large or too complex; "
+                                                                      "only part of it was read"})
     events.sort(key=lambda e: (e["start"], e["calendar"], e["title"]))
     result["events"] = events[:MAX_EVENTS]
     result["ok"] = not result["errors"]

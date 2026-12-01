@@ -142,6 +142,129 @@ class RecurrenceTests(unittest.TestCase):
         self.assertEqual(len(run(text, dt.datetime(2026, 11, 16, tzinfo=TOKYO))), 1)
 
 
+class FeedBudgetTests(unittest.TestCase):
+    """A subscribed feed is bounded as a whole, not only per rule."""
+
+    NAMES = ("MAX_FEED_COMPONENTS", "MAX_FEED_PROPERTIES", "MAX_FEED_RECURRENCE_WORK", "MAX_FEED_RESULTS",
+             "MAX_FEED_TEXT")
+
+    def setUp(self):
+        self.saved = {n: getattr(me, n) for n in self.NAMES}
+        self.day = dt.datetime(2026, 11, 16, tzinfo=TOKYO)
+
+    def tearDown(self):
+        for n, v in self.saved.items():
+            setattr(me, n, v)
+
+    def collect(self, text):
+        budget = me.FeedBudget()
+        ws = self.day.replace(hour=0)
+        return me.collect(text, "Test", {EMAIL}, [], [], ws, ws + dt.timedelta(days=2), budget), budget
+
+    def test_recurrence_work_is_shared_by_every_rule(self):
+        # Each COUNT rule alone stays under the per-rule limit, but 300 of
+        # them from 1970 add up to far more work than the feed may spend.
+        costly = [vevent(UID=f"r{i}", SUMMARY="old", DTSTART="19700101T000000Z", DTEND="19700101T010000Z",
+                         RRULE="FREQ=DAILY;COUNT=90000") for i in range(300)]
+        plain = vevent(UID="p", SUMMARY="Today", DTSTART="20261116T010000Z", DTEND="20261116T020000Z")
+        events, budget = self.collect(cal(*costly, plain))
+        self.assertTrue(budget.exhausted)
+        self.assertEqual(budget.work, 0)
+        # Expansion stopped; events that need none are still read.
+        self.assertIn("Today", [e["title"] for e in events])
+
+    def test_yearly_ordinals_are_charged_for_the_days_they_scan(self):
+        me.MAX_FEED_RECURRENCE_WORK = 5000
+        rule = vevent(UID="y", SUMMARY="y", DTSTART="19700105T000000Z", DTEND="19700105T010000Z",
+                      RRULE="FREQ=YEARLY;BYDAY=1MO,2TU;COUNT=1000")
+        events, budget = self.collect(cal(rule))
+        self.assertTrue(budget.exhausted)
+        self.assertEqual(events, [])
+
+    def test_components_stop_being_read_at_the_limit(self):
+        me.MAX_FEED_COMPONENTS = 4  # VCALENDAR and three VEVENTs
+        evs = [vevent(UID=str(i), SUMMARY=f"e{i}", DTSTART=f"20261116T0{i}0000Z", DTEND=f"20261116T0{i}3000Z")
+               for i in range(5)]
+        events, budget = self.collect(cal(*evs))
+        self.assertTrue(budget.exhausted)
+        self.assertEqual([e["title"] for e in events], ["e0", "e1", "e2"])
+
+    def test_properties_are_kept_only_for_events_and_up_to_the_limit(self):
+        alarm = "BEGIN:VALARM\r\n" + "X-JUNK:1\r\n" * 50 + "END:VALARM"
+        ev = ("BEGIN:VEVENT\r\nUID:a\r\nSUMMARY:kept\r\nDTSTART:20261116T010000Z\r\nDTEND:20261116T020000Z\r\n"
+              + alarm + "\r\nEND:VEVENT")
+        events, budget = self.collect(cal("X-WR-CALNAME:big", ev))
+        self.assertEqual([e["title"] for e in events], ["kept"])
+        self.assertEqual(me.MAX_FEED_PROPERTIES - budget.properties, 4)  # the alarm's are not kept
+        me.MAX_FEED_PROPERTIES = 3
+        events, budget = self.collect(cal(ev))
+        self.assertTrue(budget.exhausted)
+        self.assertEqual(events, [])  # cut off before its END
+
+    def test_each_event_is_built_once_and_its_notes_count_against_the_feed(self):
+        me.MAX_FEED_TEXT = 150  # room for one event's notes (117 characters), not two
+        notes = "https://meet.google.com/abc-defg-hij " + "x" * 80
+        rule = vevent(UID="d", SUMMARY="daily", DESCRIPTION=notes, DTSTART="20261110T010000Z",
+                      DTEND="20261110T020000Z", RRULE="FREQ=DAILY")
+        other = vevent(UID="o", SUMMARY="other", DESCRIPTION=notes, DTSTART="20261116T050000Z",
+                       DTEND="20261116T060000Z")
+        events, budget = self.collect(cal(rule, other))
+        by_title = {}
+        for e in events:
+            by_title.setdefault(e["title"], []).append(e)
+        # Both occurrences of the rule share one build, notes included.
+        self.assertEqual(len(by_title["daily"]), 2)
+        self.assertTrue(all(e["notes"] and e["link"] for e in by_title["daily"]))
+        self.assertIsNot(by_title["daily"][0]["link"], by_title["daily"][1]["link"])
+        # The second event's notes no longer fit: listed, without them.
+        self.assertEqual(by_title["other"][0]["notes"], "")
+        self.assertIsNone(by_title["other"][0]["link"])
+        self.assertTrue(budget.exhausted)
+
+    def test_raw_text_and_property_heads_are_read_only_so_far(self):
+        long_desc = "a" * (me.MAX_RAW_TEXT + 500)
+        events, _ = self.collect(cal(vevent(UID="r", SUMMARY="s", DESCRIPTION=long_desc,
+                                            DTSTART="20261116T010000Z", DTEND="20261116T020000Z")))
+        self.assertLessEqual(len(events[0]["notes"]), me.MAX_RAW_TEXT)
+        self.assertEqual(me.split_property("X;P=\"" + "a" * (me.MAX_PROPERTY_HEAD + 10)), ("", {}, ""))
+        self.assertEqual(me.split_property('DTSTART;TZID="A:B":2026'), ("DTSTART", {"TZID": "A:B"}, "2026"))
+
+    def test_results_stop_being_built_at_the_limit(self):
+        me.MAX_FEED_RESULTS = 2
+        rule = vevent(UID="h", SUMMARY="hourly", DTSTART="20261116T000000Z", DTEND="20261116T001000Z",
+                      RRULE="FREQ=DAILY", RDATE="20261116T050000Z,20261116T060000Z,20261116T070000Z")
+        events, budget = self.collect(cal(rule))
+        self.assertTrue(budget.exhausted)
+        self.assertEqual(len(events), 2)
+
+    def test_an_ordinary_feed_stays_within_budget(self):
+        rule = vevent(UID="w", SUMMARY="Weekly", DTSTART="20200106T100000Z", DTEND="20200106T110000Z",
+                      RRULE="FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR")
+        events, budget = self.collect(cal(rule))
+        self.assertFalse(budget.exhausted)
+        self.assertEqual(len(events), 2)
+
+    def test_main_reports_a_feed_read_only_in_part(self):
+        me.MAX_FEED_COMPONENTS = 2  # VCALENDAR and one VEVENT
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as d:
+            ics = os.path.join(d, "a.ics")
+            with open(ics, "w") as fh:
+                fh.write(cal(*(vevent(UID=str(i), SUMMARY=f"e{i}", DTSTART="20261116T010000Z",
+                                      DTEND="20261116T020000Z") for i in range(3))))
+            cfg = os.path.join(d, "config.json")
+            with open(cfg, "w") as fh:
+                json.dump({"calendars": [{"name": "Big", "path": ics}]}, fh)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                me.main(["--config", cfg, "--now", str(int(self.day.replace(hour=8).timestamp() * 1000))])
+        out = json.loads(buf.getvalue())
+        self.assertEqual([e["title"] for e in out["events"]], ["e0"])
+        self.assertEqual(out["errors"][0]["calendar"], "Big")
+        self.assertIn("only part of it was read", out["errors"][0]["message"])
+
+
 class AttendeeTests(unittest.TestCase):
     def test_partstat_for_own_address(self):
         base = dict(DTSTART="20261116T010000Z", DTEND="20261116T020000Z")
