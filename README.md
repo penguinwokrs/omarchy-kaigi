@@ -296,7 +296,10 @@ browser is the Chrome (or Chromium) whose profiles Kaigi reads.
   right-click refetches the feeds.
 - **Popup:** click an event to join it. The ⌄ button at the right of an event
   (or a click on an event without a meeting link) shows its location,
-  attendees and description, and a **Hide this event** button. **New meeting**
+  attendees and description, and a **Hide this event** button. A meeting with
+  more than eight other people (or names too long for three rows) shows only
+  its count by reply; click it for the names by reply (up to 50 are listed).
+  **New meeting**
   opens a new meeting on the service set in Settings → General. For Google
   Meet with more than one Google account signed in, it first lists the
   accounts so you can pick which one to create the meeting as (Kaigi adds

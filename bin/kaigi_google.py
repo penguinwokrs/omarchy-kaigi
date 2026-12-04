@@ -804,6 +804,8 @@ def convert(snapshot, account_email, cal_name, helpers, custom, filters, local):
             if any(rx.search(title) for rx in filters):
                 continue
             attendees = [a for a in item.get("attendees") or [] if isinstance(a, dict)]
+            people = [(a.get("displayName") or a.get("email"), RESPONSE.get(a.get("responseStatus"), "pending"),
+                       a.get("self"), a.get("organizer")) for a in attendees]
             participation = "accepted"
             if attendees:
                 me = next((a for a in attendees if a.get("self")), None)
@@ -834,9 +836,8 @@ def convert(snapshot, account_email, cal_name, helpers, custom, filters, local):
                 "participation": participation,
                 "hasAttendees": bool(attendees),
                 "attendeeCount": len(attendees),
-                "attendees": helpers["attendee_list"](
-                    (a.get("displayName") or a.get("email"), RESPONSE.get(a.get("responseStatus"), "pending"),
-                     a.get("self"), a.get("organizer")) for a in attendees) if "attendee_list" in helpers else [],
+                "attendees": helpers["attendee_list"](people) if "attendee_list" in helpers else [],
+                "attendeeResponses": helpers["attendee_responses"](people) if "attendee_responses" in helpers else None,
                 "notes": helpers["notes_text"](description) if "notes_text" in helpers else "",
                 "notesHtml": helpers["notes_html"](description) if "notes_html" in helpers else "",
                 "link": link,

@@ -21,6 +21,7 @@ import argparse
 import calendar as calmod
 import datetime as dt
 import hashlib
+import heapq
 import html
 import html.parser
 import io
@@ -995,16 +996,32 @@ def notes_html(description):
         return notes_linkify(notes_text(text)).replace("\n", "<br>")
 
 
+# A meeting with more than MAX_ATTENDEES names keeps the organizer, you, then
+# accepted, maybe, not answered and declined, each in feed order. A smaller
+# one keeps feed order.
+RESPONSE_ORDER = {"accepted": 0, "tentative": 1, "pending": 2, "declined": 3}
+
+
 def attendee_list(people):
     """people: iterable of (name, response, is_self, is_organizer)."""
-    out = []
-    for name, response, is_self, is_organizer in people:
-        name = " ".join(str(name or "").split())
-        if not name:
-            continue
-        out.append({"name": clip(name, 120), "response": response, "self": bool(is_self), "organizer": bool(is_organizer)})
-        if len(out) >= MAX_ATTENDEES:
-            break
+    def named():
+        for i, (name, response, is_self, is_organizer) in enumerate(people):
+            # The 1,000 bounds the work on a name past the 120 kept.
+            name = " ".join(str(name or "")[:1000].split())
+            if name:
+                yield (not is_organizer, not is_self, RESPONSE_ORDER.get(response, 2), i), name, response, is_self, is_organizer
+    kept = heapq.nsmallest(MAX_ATTENDEES + 1, named(), key=lambda entry: entry[0])
+    if len(kept) <= MAX_ATTENDEES:
+        kept.sort(key=lambda entry: entry[0][3])
+    return [{"name": clip(name, 120), "response": response, "self": bool(is_self), "organizer": bool(is_organizer)}
+            for _key, name, response, is_self, is_organizer in kept[:MAX_ATTENDEES]]
+
+
+def attendee_responses(people):
+    """Replies counted over everyone invited, named or not, past MAX_ATTENDEES."""
+    out = {key: 0 for key in RESPONSE_ORDER}
+    for _name, response, _is_self, _is_organizer in people:
+        out[response if response in out else "pending"] += 1
     return out
 
 
@@ -1078,6 +1095,7 @@ def event_base(props, emails, custom_patterns, notes=True):
         "hasAttendees": bool(attendees),
         "attendeeCount": len(attendees),
         "attendees": attendee_list(people),
+        "attendeeResponses": attendee_responses(people),
         "notes": notes_text(description),
         "notesHtml": notes_html(description),
         "link": link,
@@ -1313,7 +1331,7 @@ def main(argv=None):
                 helpers = {"find_link": find_link, "add_authuser": add_authuser, "strip_html": strip_html,
                            "clip": clip, "to_ms": to_ms, "max_title": MAX_TITLE, "max_text": MAX_TEXT,
                            "notes_text": notes_text, "notes_html": notes_html,
-                           "attendee_list": attendee_list}
+                           "attendee_list": attendee_list, "attendee_responses": attendee_responses}
                 try:
                     events.extend(e for e in google.convert(snap, email, name, helpers, custom, filters, LOCAL)
                                   if e["end"] > to_ms(window_start) and e["start"] < to_ms(window_end))

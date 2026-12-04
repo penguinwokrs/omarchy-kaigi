@@ -334,6 +334,86 @@ function attendeeSummary(event, label, more, max) {
   return text
 }
 
+// A meeting's names fold behind its count by reply when there are more of
+// them than the line shows (folds below; the popup also folds a line that
+// wraps past three rows). Counts are over everyone invited: the feed counts
+// replies past the 50 names it keeps.
+var RESPONSES = ["accepted", "tentative", "pending", "declined"]
+
+function attendeeTotal(event) {
+  var list = (event && event.attendees) || []
+  return Math.max(Number(event && event.attendeeCount) || 0, list.length)
+}
+
+function responseOf(a) {
+  return RESPONSES.indexOf(a && a.response) >= 0 ? a.response : "pending"
+}
+
+function attendeeResponses(event) {
+  var out = { accepted: 0, tentative: 0, pending: 0, declined: 0 }
+  var given = event && event.attendeeResponses
+  var i
+  if (given && typeof given === "object") {
+    for (i = 0; i < RESPONSES.length; i++) out[RESPONSES[i]] = Math.max(0, Math.floor(Number(given[RESPONSES[i]]) || 0))
+    return out
+  }
+  var list = (event && event.attendees) || []
+  for (i = 0; i < list.length; i++) if (list[i]) out[responseOf(list[i])]++
+  return out
+}
+
+// Whether attendeeSummary(event, …, max) leaves names out.
+function attendeesFold(event, max) {
+  var list = (event && event.attendees) || []
+  var self = list.some(function(a) { return a && a.self })
+  return attendeeTotal(event) - (self ? 1 : 0) > max
+}
+
+// "Attendees (52): 30 accepted, 20 not answered, 2 declined". labels: title
+// (%1 the count), accepted, tentative, pending, declined (%1 each) and
+// separator.
+function attendeeCountLine(event, labels) {
+  var count = attendeeTotal(event)
+  if (count === 0) return ""
+  var r = attendeeResponses(event), parts = []
+  for (var i = 0; i < RESPONSES.length; i++)
+    if (r[RESPONSES[i]] > 0) parts.push(String(labels[RESPONSES[i]]).replace("%1", String(r[RESPONSES[i]])))
+  return String(labels.title).replace("%1", String(count)) + (parts.length ? " " + parts.join(labels.separator) : "")
+}
+
+// The names by reply for the opened list: the organizer, then you, then the
+// rest in feed order; more is everyone with that reply the feed left unnamed.
+function attendeeGroups(event) {
+  var r = attendeeResponses(event)
+  var list = ((event && event.attendees) || []).filter(function(a) { return a && a.name })
+  var groups = []
+  for (var g = 0; g < RESPONSES.length; g++) {
+    var key = RESPONSES[g]
+    var people = list.filter(function(a) { return responseOf(a) === key })
+      .map(function(a, i) { return { a: a, rank: (a.organizer ? 0 : a.self ? 1 : 2) * 100000 + i } })
+      .sort(function(x, y) { return x.rank - y.rank })
+      .map(function(x) { return x.a })
+    var count = Math.max(r[key], people.length)
+    if (count === 0) continue
+    groups.push({ response: key, count: count, people: people, more: count - people.length })
+  }
+  return groups
+}
+
+// One line per reply: "Accepted (30): Ana (organizer), You, Ben, +27 more".
+// labels: accepted, tentative, pending, declined (%1 the count), more (%1),
+// you, organizer (%1 the name).
+function attendeeGroupsText(event, labels) {
+  return attendeeGroups(event).map(function(group) {
+    var names = group.people.map(function(a) {
+      var name = a.self ? String(labels.you) : String(a.name)
+      return a.organizer ? String(labels.organizer).replace("%1", name) : name
+    })
+    if (group.more > 0) names.push(String(labels.more).replace("%1", String(group.more)))
+    return String(labels[group.response]).replace("%1", String(group.count)) + " " + names.join(", ")
+  }).join("\n")
+}
+
 // ---- new meetings and bookmarks ---------------------------------------------
 
 var CREATE_MEETING = [
@@ -748,6 +828,12 @@ if (typeof module !== "undefined") {
     createMeetingAccounts: createMeetingAccounts,
     parseBookmarks: parseBookmarks,
     attendeeSummary: attendeeSummary,
+    attendeeTotal: attendeeTotal,
+    attendeeResponses: attendeeResponses,
+    attendeesFold: attendeesFold,
+    attendeeCountLine: attendeeCountLine,
+    attendeeGroups: attendeeGroups,
+    attendeeGroupsText: attendeeGroupsText,
     pendingAutoJoinRows: pendingAutoJoinRows,
     actionIdentity: actionIdentity,
     pruneFired: pruneFired,

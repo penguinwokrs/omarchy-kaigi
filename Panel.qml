@@ -112,6 +112,20 @@ Panel {
   // ---- details ----
   property string expandedId: ""
   function toggleDetails(id) { expandedId = expandedId === id ? "" : id }
+  // A large meeting's names, opened under its count.
+  property string attendeesOpenId: ""
+  function toggleAttendees(id) { attendeesOpenId = attendeesOpenId === id ? "" : id }
+  onExpandedIdChanged: attendeesOpenId = ""
+  readonly property var countLabels: ({
+    title: strings.t("details.attendees"), separator: strings.t("details.count.separator"),
+    accepted: strings.t("details.count.accepted"), tentative: strings.t("details.count.tentative"),
+    pending: strings.t("details.count.pending"), declined: strings.t("details.count.declined")
+  })
+  readonly property var groupLabels: ({
+    accepted: strings.t("details.group.accepted"), tentative: strings.t("details.group.tentative"),
+    pending: strings.t("details.group.pending"), declined: strings.t("details.group.declined"),
+    more: strings.t("details.more"), you: strings.t("details.you"), organizer: strings.t("details.organizer")
+  })
 
   // ---- bookmarks ----
   readonly property var bookmarks: Model.parseBookmarks(config.bookmarks)
@@ -152,6 +166,7 @@ Panel {
   onOpenedChanged: {
     cursor = -1
     expandedId = ""
+    attendeesOpenId = ""
     choosingAccount = false
     if (opened && service) service.refresh(false)
   }
@@ -508,14 +523,98 @@ Panel {
                     font.pixelSize: Style.font.bodySmall
                     text: entry.expanded && entry.event.location ? "󰍎 " + String(entry.event.location).slice(0, 300) : ""
                   }
-                  PlainText {
+                  // Attendees: up to eight names, as before, when they fit in three rows.
+                  // More people, or names that wrap past three rows, fold behind
+                  // the count by reply; a click opens them by reply, in a box
+                  // that scrolls once it is taller than about eight rows.
+                  Column {
+                    id: attendees
                     width: parent.textWidth
-                    visible: text !== ""
-                    wrapMode: Text.Wrap
-                    elide: Text.ElideNone
-                    font.pixelSize: Style.font.bodySmall
-                    color: root.dim
-                    text: entry.expanded ? Model.attendeeSummary(entry.event, strings.t("details.attendees"), strings.t("details.more"), 8) : ""
+                    visible: inline !== ""
+                    spacing: Style.space(4)
+                    readonly property string inline: entry.expanded
+                      ? Model.attendeeSummary(entry.event, strings.t("details.attendees"), strings.t("details.more"), 8) : ""
+                    readonly property bool folded: inline !== "" && (Model.attendeesFold(entry.event, 8) || inlineFit.lineCount > 3)
+                    readonly property bool open: folded && root.attendeesOpenId === entry.event.id
+
+                    // Measures the line; never drawn.
+                    PlainText {
+                      id: inlineFit
+                      visible: false
+                      width: parent.width
+                      wrapMode: Text.Wrap
+                      elide: Text.ElideNone
+                      font.pixelSize: Style.font.bodySmall
+                      text: attendees.inline
+                    }
+                    PlainText {
+                      width: parent.width
+                      visible: !attendees.folded
+                      wrapMode: Text.Wrap
+                      elide: Text.ElideNone
+                      font.pixelSize: Style.font.bodySmall
+                      color: root.dim
+                      text: attendees.inline
+                    }
+                    Item {
+                      objectName: "attendeesToggle"
+                      width: parent.width
+                      height: countLine.implicitHeight
+                      visible: attendees.folded
+
+                      PlainText {
+                        id: countLine
+                        width: parent.width - countGlyph.width - Style.space(6)
+                        wrapMode: Text.Wrap
+                        elide: Text.ElideNone
+                        font.pixelSize: Style.font.bodySmall
+                        color: countMouse.containsMouse ? root.foreground : root.dim
+                        text: attendees.folded ? Model.attendeeCountLine(entry.event, root.countLabels) : ""
+                      }
+                      PlainText {
+                        id: countGlyph
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        width: Style.space(16)
+                        horizontalAlignment: Text.AlignHCenter
+                        font.pixelSize: Style.font.bodySmall
+                        color: countMouse.containsMouse || attendees.open ? root.foreground : root.dim
+                        text: attendees.open ? "󰅃" : "󰅀" // nf-md-chevron_up / chevron_down
+                      }
+                      MouseArea {
+                        id: countMouse
+                        anchors.fill: parent
+                        anchors.topMargin: -Style.space(2)
+                        anchors.bottomMargin: -Style.space(2)
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.toggleAttendees(entry.event.id)
+                      }
+                    }
+                    Flickable {
+                      id: attendeeList
+                      objectName: "attendeeList"
+                      width: parent.width
+                      height: Math.min(groups.implicitHeight, Style.space(170))
+                      visible: attendees.open
+                      contentWidth: width
+                      contentHeight: groups.implicitHeight
+                      clip: true
+                      boundsBehavior: Flickable.StopAtBounds
+                      interactive: contentHeight > height
+                      // Shown while the names run past the box, so it reads as one that scrolls.
+                      ScrollBar.vertical: ScrollBar { policy: attendeeList.interactive ? ScrollBar.AlwaysOn : ScrollBar.AsNeeded }
+
+                      PlainText {
+                        id: groups
+                        width: attendeeList.width - Style.space(10)
+                        wrapMode: Text.Wrap
+                        elide: Text.ElideNone
+                        font.pixelSize: Style.font.bodySmall
+                        color: root.dim
+                        text: attendees.open ? Model.attendeeGroupsText(entry.event, root.groupLabels) : ""
+                      }
+                    }
                   }
                   // Notes as markup bin/kaigi-events made safe (links, bold, lists;
                   // never images or styles), else the plain notes with their
@@ -545,7 +644,7 @@ Panel {
                   }
                   PlainText {
                     width: parent.textWidth
-                    visible: entry.expanded && !entry.event.location && !entry.event.notes && !(entry.event.attendees || []).length
+                    visible: entry.expanded && !entry.event.location && !entry.event.notes && Model.attendeeTotal(entry.event) === 0
                     font.pixelSize: Style.font.bodySmall
                     color: root.dim
                     text: strings.t("details.none")

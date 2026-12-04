@@ -290,9 +290,38 @@ class AttendeeTests(unittest.TestCase):
         self.assertEqual(e["notes"], "Agenda\nItem")
         self.assertEqual(e["notesHtml"], "Agenda<br>Item")
         self.assertEqual(e["attendeeCount"], 2)
+        self.assertEqual(e["attendeeResponses"], {"accepted": 1, "tentative": 0, "pending": 1, "declined": 0})
         self.assertEqual(e["attendees"], [
             {"name": "Ana", "response": "accepted", "self": False, "organizer": True},
             {"name": "me@example.com", "response": "pending", "self": True, "organizer": False}])
+
+    def test_a_large_meeting_keeps_the_organizer_and_you_and_counts_everyone(self):
+        # 200 invited; the organizer and you come after the first 50 in the feed.
+        stat = ["ACCEPTED", "NEEDS-ACTION", "DECLINED", "TENTATIVE"]
+        people = [f"ATTENDEE;CN=Person {i};PARTSTAT={stat[i % 4]}:mailto:p{i}@example.com" for i in range(198)]
+        people.insert(120, "ATTENDEE;CN=Host;PARTSTAT=ACCEPTED:mailto:host@example.com")
+        people.insert(150, "ATTENDEE;PARTSTAT=TENTATIVE:mailto:me@example.com")
+        text = cal("\r\n".join(["BEGIN:VEVENT", "UID:1", "SUMMARY:Town hall", "DTSTART:20261116T010000Z",
+                                 "DTEND:20261116T020000Z", "ORGANIZER;CN=Host:mailto:host@example.com"]
+                                + people + ["END:VEVENT"]))
+        [e] = run(text, dt.datetime(2026, 11, 16, tzinfo=TOKYO))
+        self.assertEqual(e["attendeeCount"], 200)
+        self.assertEqual(e["attendeeResponses"], {"accepted": 51, "tentative": 50, "pending": 50, "declined": 49})
+        self.assertEqual(len(e["attendees"]), me.MAX_ATTENDEES)
+        self.assertEqual([(a["name"], a["organizer"], a["self"]) for a in e["attendees"][:2]],
+                         [("Host", True, False), ("me@example.com", False, True)])
+        # Then by reply: everyone accepted before the first who has not.
+        replies = [a["response"] for a in e["attendees"][2:]]
+        self.assertEqual(replies, sorted(replies, key=me.RESPONSE_ORDER.get))
+        self.assertEqual(replies[:3], ["accepted"] * 3)
+
+    def test_attendee_responses_count_the_unnamed(self):
+        people = [("Ana", "accepted", False, True), ("", "declined", False, False), (None, "odd", False, False)]
+        self.assertEqual(me.attendee_responses(people), {"accepted": 1, "tentative": 0, "pending": 1, "declined": 1})
+        self.assertEqual([a["name"] for a in me.attendee_list(people)], ["Ana"])
+        # Up to MAX_ATTENDEES names keep the feed's order.
+        small = [("Ben", "declined", False, False), ("Me", "pending", True, False), ("Ana", "accepted", False, True)]
+        self.assertEqual([a["name"] for a in me.attendee_list(small)], ["Ben", "Me", "Ana"])
 
     def test_feed_email_from_google_url(self):
         url = "https://calendar.google.com/calendar/ical/me%40example.com/private-abc/basic.ics"
