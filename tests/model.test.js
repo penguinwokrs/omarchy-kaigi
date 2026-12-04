@@ -322,6 +322,48 @@ test("attendee summary puts the organizer first and leaves you out", () => {
   assert.equal(M.attendeeSummary(ev(0, 30), "A (%1):", "+%1", 8), "")
 })
 
+test("a large meeting folds its names behind the count by reply", () => {
+  const labels = { title: "Attendees (%1):", accepted: "%1 accepted", tentative: "%1 maybe", pending: "%1 not answered",
+    declined: "%1 declined", separator: ", " }
+  const people = (n) => Array.from({ length: n }, (_, i) => ({ name: "P" + i, response: "accepted" }))
+  // Eight others fit the line; a ninth folds it. You are not counted against it.
+  assert.equal(M.attendeesFold(ev(0, 30, { attendeeCount: 8, attendees: people(8) }), 8), false)
+  assert.equal(M.attendeesFold(ev(0, 30, { attendeeCount: 9, attendees: people(9) }), 8), true)
+  assert.equal(M.attendeesFold(ev(0, 30, { attendeeCount: 9, attendees: people(8).concat([{ name: "Me", self: true }]) }), 8), false)
+  // The feed keeps 50 names but counts every reply.
+  const big = ev(0, 30, { attendeeCount: 200, attendees: people(50),
+    attendeeResponses: { accepted: 120, tentative: 0, pending: 70, declined: 10 } })
+  assert.equal(M.attendeesFold(big, 8), true)
+  assert.equal(M.attendeeCountLine(big, labels), "Attendees (200): 120 accepted, 70 not answered, 10 declined")
+  // An older feed without the counts: the listed names are counted.
+  const old = ev(0, 30, { attendeeCount: 3, attendees: [{ name: "A", response: "accepted" }, { name: "B", response: "declined" }, { name: "C" }] })
+  assert.deepEqual(M.attendeeResponses(old), { accepted: 1, tentative: 0, pending: 1, declined: 1 })
+  assert.equal(M.attendeeCountLine(old, labels), "Attendees (3): 1 accepted, 1 not answered, 1 declined")
+  assert.equal(M.attendeeCountLine(ev(0, 30), labels), "")
+  // Bad counts are read as none.
+  assert.deepEqual(M.attendeeResponses(ev(0, 30, { attendeeResponses: { accepted: "x", declined: -3, pending: 2.7 } })),
+    { accepted: 0, tentative: 0, pending: 2, declined: 0 })
+})
+
+test("opened names come by reply: organizer, you, then the rest", () => {
+  const labels = { accepted: "Accepted (%1):", tentative: "Maybe (%1):", pending: "Not answered (%1):", declined: "Declined (%1):",
+    more: "+%1 more", you: "you", organizer: "%1 (organizer)" }
+  const e = ev(0, 30, { attendeeCount: 60, attendees: [
+    { name: "Ben", response: "accepted" }, { name: "Me", self: true, response: "accepted" },
+    { name: "Ana", organizer: true, response: "accepted" }, { name: "Cy", response: "declined" },
+    { name: "Di", response: "weird" }, { name: "", response: "accepted" }],
+    attendeeResponses: { accepted: 40, tentative: 0, pending: 15, declined: 5 } })
+  assert.deepEqual(M.attendeeGroups(e).map((g) => [g.response, g.count, g.people.map((a) => a.name), g.more]), [
+    ["accepted", 40, ["Ana", "Me", "Ben"], 37],
+    ["pending", 15, ["Di"], 14],
+    ["declined", 5, ["Cy"], 4]])
+  assert.equal(M.attendeeGroupsText(e, labels),
+    "Accepted (40): Ana (organizer), you, Ben, +37 more\nNot answered (15): Di, +14 more\nDeclined (5): Cy, +4 more")
+  // Everyone named: no "+N more".
+  assert.equal(M.attendeeGroupsText(ev(0, 30, { attendeeCount: 1, attendees: [{ name: "Ana", response: "tentative" }] }), labels),
+    "Maybe (1): Ana")
+})
+
 test("a service can open in a browser of its own", () => {
   const meet = "https://meet.google.com/abc-defg-hij"
   const browsers = [{ id: "firefox.desktop" }, { id: "google-chrome.desktop" }]

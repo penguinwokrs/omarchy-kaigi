@@ -566,7 +566,8 @@ class BudgetTests(unittest.TestCase):
 class ConvertTests(unittest.TestCase):
     helpers = {"find_link": me.find_link, "add_authuser": me.add_authuser, "strip_html": me.strip_html,
                "clip": me.clip, "to_ms": me.to_ms, "max_title": 300, "max_text": 4000,
-               "notes_text": me.notes_text, "notes_html": me.notes_html, "attendee_list": me.attendee_list}
+               "notes_text": me.notes_text, "notes_html": me.notes_html, "attendee_list": me.attendee_list,
+               "attendee_responses": me.attendee_responses}
 
     def convert(self, items, filters=()):
         snap = {"calendars": [{"id": "me@example.com", "summary": "Me", "color": "#4285f4"}],
@@ -620,6 +621,19 @@ class ConvertTests(unittest.TestCase):
         self.assertEqual(got["Sync"]["attendees"], [
             {"name": "x@example.com", "response": "accepted", "self": False, "organizer": False},
             {"name": "me@example.com", "response": "pending", "self": True, "organizer": False}])
+        self.assertEqual(got["Sync"]["attendeeResponses"], {"accepted": 1, "tentative": 0, "pending": 1, "declined": 0})
+
+    def test_a_large_meeting_counts_replies_past_the_names_kept(self):
+        base = {"start": {"dateTime": "2026-11-16T10:00:00+09:00"}, "end": {"dateTime": "2026-11-16T10:30:00+09:00"}}
+        status = ["accepted", "needsAction", "declined", "tentative"]
+        people = [{"email": f"p{i}@example.com", "displayName": f"Person {i}", "responseStatus": status[i % 4]} for i in range(118)]
+        people.insert(60, {"email": "host@example.com", "organizer": True, "responseStatus": "accepted"})
+        people.insert(100, {"email": "me@example.com", "self": True, "responseStatus": "declined"})
+        [e] = self.convert([dict(base, id="a", summary="All hands", attendees=people)])
+        self.assertEqual(e["attendeeCount"], 120)
+        self.assertEqual(e["attendeeResponses"], {"accepted": 31, "tentative": 29, "pending": 30, "declined": 30})
+        self.assertEqual(len(e["attendees"]), 50)
+        self.assertEqual([a["name"] for a in e["attendees"][:2]], ["host@example.com", "me@example.com"])
 
     def test_notes_are_plain_text(self):
         base = {"start": {"dateTime": "2026-11-16T10:00:00+09:00"}, "end": {"dateTime": "2026-11-16T10:30:00+09:00"}}
