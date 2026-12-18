@@ -520,6 +520,30 @@ function dueActions(events, config, now, fired) {
   return out
 }
 
+// Auto-join trusts your answer as of the last fetch, which can be
+// refreshMinutes old, so a meeting declined just before it starts would still
+// open. Each auto-join therefore waits for a forced fetch begun no earlier than
+// AUTO_JOIN_RECHECK before its fire time (checkedAt: when the last forced fetch
+// that came back began), and asks for it that far ahead so it rarely waits.
+// Returns { hold: { identity: true }, fetch: bool }: the due auto-joins to
+// leave unclaimed for now, and whether a forced fetch is wanted.
+var AUTO_JOIN_RECHECK = 20 * 1000
+
+function autoJoinRecheck(events, config, now, fired, checkedAt) {
+  var hold = {}
+  var fetch = false
+  var lists = [dueActions(events, config, now, fired), dueActions(events, config, now + AUTO_JOIN_RECHECK, fired)]
+  for (var l = 0; l < lists.length; l++) {
+    for (var i = 0; i < lists[l].length; i++) {
+      var a = lists[l][i]
+      if (a.kind !== "autoJoin" || (Number(checkedAt) || 0) >= a.fireAt - AUTO_JOIN_RECHECK) continue
+      fetch = true
+      if (l === 0) hold[a.identity] = true
+    }
+  }
+  return { hold: hold, fetch: fetch }
+}
+
 // Fired-identity bookkeeping kept on disk; drop entries older than two days.
 function pruneFired(fired, now) {
   var out = {}
@@ -819,6 +843,8 @@ if (typeof module !== "undefined") {
     menuAppearance: menuAppearance,
     menuSections: menuSections,
     dueActions: dueActions,
+    AUTO_JOIN_RECHECK: AUTO_JOIN_RECHECK,
+    autoJoinRecheck: autoJoinRecheck,
     passesEventFilter: passesEventFilter,
     snoozeKey: snoozeKey,
     dueSnoozes: dueSnoozes,

@@ -115,6 +115,32 @@ test("auto-join follows MeetingBar: link required, declined/all-day skipped, fil
   assert.equal(M.dueActions(tentative, Object.assign({ showTentativeEvents: "hide" }, cfg), at, {}).length, 0)
 })
 
+test("auto-join waits for a fresh fetch, asked for ahead of time", () => {
+  const cfg = { automaticEventJoin: true, automaticEventJoinTime: 60, joinEventNotification: true }
+  const e = ev(5, 30)
+  const fireAt = e.start - 60 * 1000
+  const R = M.AUTO_JOIN_RECHECK
+  // Well before: nothing due, nothing to fetch.
+  assert.deepEqual(M.autoJoinRecheck([e], cfg, fireAt - R - 1000, {}, 0), { hold: {}, fetch: false })
+  // Within the lead: fetch, nothing to hold yet.
+  assert.deepEqual(M.autoJoinRecheck([e], cfg, fireAt - R + 1000, {}, 0), { hold: {}, fetch: true })
+  // Due with only an old answer: the auto-join is held, the notification is not.
+  const held = M.autoJoinRecheck([e], cfg, fireAt, {}, fireAt - R - 1)
+  assert.equal(held.fetch, true)
+  const due = M.dueActions([e], cfg, fireAt, {})
+  assert.deepEqual(due.filter(d => held.hold[d.identity]).map(d => d.kind), ["autoJoin"])
+  // A forced fetch begun within the lead releases it.
+  assert.deepEqual(M.autoJoinRecheck([e], cfg, fireAt, {}, fireAt - R), { hold: {}, fetch: false })
+  // Declined in that fetch: nothing to join, nothing more to fetch.
+  const declined = Object.assign({}, e, { participation: "declined" })
+  assert.equal(M.dueActions([declined], cfg, fireAt, {}).filter(d => d.kind === "autoJoin").length, 0)
+  assert.deepEqual(M.autoJoinRecheck([declined], cfg, fireAt, {}, 0), { hold: {}, fetch: false })
+  // Already joined, or auto-join off: no fetch.
+  const fired = { [due.find(d => d.kind === "autoJoin").identity]: fireAt }
+  assert.equal(M.autoJoinRecheck([e], cfg, fireAt + 5000, fired, 0).fetch, false)
+  assert.equal(M.autoJoinRecheck([e], Object.assign({}, cfg, { automaticEventJoin: false }), fireAt, {}, 0).fetch, false)
+})
+
 test("launchable URLs and notification text", () => {
   assert.ok(M.launchableUrl("https://meet.google.com/abc"))
   assert.ok(M.launchableUrl("zoommtg://zoom.us/join?confno=1"))
