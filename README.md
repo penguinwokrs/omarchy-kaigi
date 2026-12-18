@@ -214,7 +214,7 @@ use `omarchy-shell kaigi set <key> <json>`, for example
 | `declinedEventsAppereance` | `strikethrough` | `strikethrough`, `hide` |
 | `pastEventsAppereance` | `show_inactive` | `show_inactive`, `hide` |
 | `joinEventNotification` / `…Time` | `true` / `0` | notification N seconds before start |
-| `endOfEventNotification` / `…Time` | `true` / `0` | notification N seconds before end |
+| `endOfEventNotification` / `…Time` | `true` / `0` | notification N seconds before end. A meeting on several calendars (same start and link) notifies once, chosen as for auto-join below |
 | `automaticEventJoin` / `…Time` | `false` / `0` | open the meeting N seconds before start. Meetings you declined are never opened; Kaigi fetches your calendars again just before, so a decline made since the last fetch counts too. A meeting on several calendars (same start and link) opens once, from the copy you answered most surely; a decline on one copy keeps it closed unless another copy says yes or maybe. This includes invitations you have not answered or answered "maybe". To leave out unanswered invitations from some calendars only, see [Auto-join for invitations you haven't answered](#auto-join-for-invitations-you-havent-answered). `showPendingEvents` / `showTentativeEvents` set to `hide` leave them out everywhere (and hide them from the menu) |
 | `actionGraceSeconds` | `300` | still fire this late, e.g. after suspend |
 | `openMeetingsIn` | `browser` | `browser` opens the link with `xdg-open` in your default browser. `webapp` opens it as its own window on the current workspace with `omarchy-launch-webapp` (Chromium-based browsers only) |
