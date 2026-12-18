@@ -144,7 +144,7 @@ Google のカレンダー1つずつと iCal フィード1本ずつにスイッ�
 | `pastEventsAppereance` | `show_inactive` | `show_inactive`、`hide` |
 | `joinEventNotification` / `…Time` | `true` / `0` | 開始の N 秒前に通知する |
 | `endOfEventNotification` / `…Time` | `true` / `0` | 終了の N 秒前に通知する |
-| `automaticEventJoin` / `…Time` | `false` / `0` | 開始の N 秒前に会議を開く。未返答や仮承諾の招待も対象。未返答の招待を一部のカレンダーだけ除くときは[未返答の招待の自動参加](#未返答の招待の自動参加)を参照。`showPendingEvents` / `showTentativeEvents` を `hide` にすると全カレンダーで除かれる（メニューからも消える） |
+| `automaticEventJoin` / `…Time` | `false` / `0` | 開始の N 秒前に会議を開く。辞退した会議は開かない。直前に予定を取り直すので、前回の取得のあとに辞退した会議も開かない。複数のカレンダーに入っている同じ会議（開始時刻とリンクが同じ）は、出欠がいちばん確かなものを1回だけ開く。どれかで辞退していれば、ほかで承諾か仮承諾していない限り開かない。未返答や仮承諾の招待も対象。未返答の招待を一部のカレンダーだけ除くときは[未返答の招待の自動参加](#未返答の招待の自動参加)を参照。`showPendingEvents` / `showTentativeEvents` を `hide` にすると全カレンダーで除かれる（メニューからも消える） |
 | `actionGraceSeconds` | `300` | スリープ明けなどで時刻を過ぎていても、この秒数以内なら実行する |
 | `openMeetingsIn` | `browser` | `browser` は `xdg-open` で既定のブラウザに開く。`webapp` は `omarchy-launch-webapp` で、今いるワークスペースに単独のウィンドウとして開く（Chrome 系ブラウザのみ） |
 | `providerOpeningModes` | `{}` | サービスごとの開き方。例: `{"zoom": "zoomApp", "teams": "teamsApp"}`。値は `default`（`openMeetingsIn` に従う）、`browser`、`webapp`、`browser:<desktop ファイル名>`（そのサービス用のブラウザ。例: `browser:firefox.desktop`）、または下の「対応サービス」にあるアプリの指定。アプリ（またはそのブラウザ）が入っていなければ既定のブラウザで開く |

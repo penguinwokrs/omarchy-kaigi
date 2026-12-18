@@ -480,6 +480,40 @@ function actionIdentity(event, kind, offsetSeconds) {
   return event.id + "|" + Math.floor(anchor / 1000) + "|" + kind + "|" + offsetSeconds
 }
 
+// One meeting on several calendars (invited on two accounts, or copied to a
+// shared calendar) comes as one event per calendar, each with its own id and
+// its own authuser on the link. Copies are the same meeting when they start
+// together and their links match without authuser.
+function sameMeetingKey(event) {
+  if (!hasLink(event)) return ""
+  var url = String(event.link.url).replace(/([?&])authuser=[^&#]*&?/g, "$1").replace(/[?&]+(#|$)/, "$1")
+  return event.start + "|" + url.toLowerCase()
+}
+
+var COPY_RANK = { accepted: 0, tentative: 1, pending: 2 }
+
+// Auto-join opens one copy of each meeting: the one you answered most surely
+// (accepted, maybe, not answered, then unknown), an invitation before an
+// event without guests, then the first in calendar order. A decline on any
+// copy stops it unless another copy says yes or maybe. Returns
+// { key: { pick: event id or "", ids: [every copy's id] } }.
+function autoJoinCopies(events, config) {
+  var groups = {}
+  for (var i = 0; i < (events || []).length; i++) {
+    var e = events[i]
+    var key = sameMeetingKey(e)
+    if (!key || e.status === "cancelled" || e.allDay || isDismissed(e, config)) continue
+    var g = groups[key] || (groups[key] = { pick: "", rank: 99, declined: false, ids: [] })
+    g.ids.push(e.id)
+    if (e.participation === "declined") { g.declined = true; continue }
+    if (!passesEventFilter(e, config) || (e.participation === "pending" && e.autoJoinPending === false)) continue
+    var rank = (e.participation in COPY_RANK ? COPY_RANK[e.participation] : 3) * 2 + (e.hasAttendees === false ? 1 : 0)
+    if (rank < g.rank) { g.rank = rank; g.pick = e.id }
+  }
+  for (var k in groups) if (groups[k].declined && groups[k].rank >= COPY_RANK.pending * 2) groups[k].pick = ""
+  return groups
+}
+
 // NotificationPlanner, evaluated on a tick instead of scheduled ahead: an
 // action is due from its fire time until the grace window runs out, once.
 // Returns [{ kind, event, identity }] sorted by fire time.
@@ -494,6 +528,7 @@ function dueActions(events, config, now, fired) {
     { kind: "hookStart", enabled: config.eventHooks === true, offset: 0, anchor: "start" },
     { kind: "hookEnd", enabled: config.eventHooks === true, offset: 0, anchor: "end" }
   ]
+  var copies = config.automaticEventJoin ? autoJoinCopies(events, config) : {}
   for (var i = 0; i < (events || []).length; i++) {
     var e = events[i]
     if (!passesEventFilter(e, config)) continue
@@ -508,6 +543,16 @@ function dueActions(events, config, now, fired) {
       if (plan.kind === "autoJoin" && e.participation === "pending" && e.autoJoinPending === false) continue
       var anchor = plan.anchor === "end" ? e.end : e.start
       var fireAt = anchor - plan.offset * 1000
+      // Only the chosen copy auto-joins, and none once any copy has (the
+      // choice can change when a fetch brings new answers).
+      if (plan.kind === "autoJoin") {
+        var group = copies[sameMeetingKey(e)]
+        if (!group || group.pick !== e.id) continue
+        var joined = false
+        for (var c = 0; c < group.ids.length; c++)
+          if (fired && fired[actionIdentity({ id: group.ids[c], start: e.start }, plan.kind, plan.offset)]) joined = true
+        if (joined) continue
+      }
       // Past the anchor (start or end) a start-type action is stale.
       var lastUseful = Math.min(fireAt + grace, plan.anchor === "end" ? e.end + grace : e.end)
       if (now < fireAt || now > lastUseful) continue
@@ -518,6 +563,30 @@ function dueActions(events, config, now, fired) {
   }
   out.sort(function(a, b) { return a.fireAt - b.fireAt })
   return out
+}
+
+// Auto-join trusts your answer as of the last fetch, which can be
+// refreshMinutes old, so a meeting declined just before it starts would still
+// open. Each auto-join therefore waits for a forced fetch begun no earlier than
+// AUTO_JOIN_RECHECK before its fire time (checkedAt: when the last forced fetch
+// that came back began), and asks for it that far ahead so it rarely waits.
+// Returns { hold: { identity: true }, fetch: bool }: the due auto-joins to
+// leave unclaimed for now, and whether a forced fetch is wanted.
+var AUTO_JOIN_RECHECK = 20 * 1000
+
+function autoJoinRecheck(events, config, now, fired, checkedAt) {
+  var hold = {}
+  var fetch = false
+  var lists = [dueActions(events, config, now, fired), dueActions(events, config, now + AUTO_JOIN_RECHECK, fired)]
+  for (var l = 0; l < lists.length; l++) {
+    for (var i = 0; i < lists[l].length; i++) {
+      var a = lists[l][i]
+      if (a.kind !== "autoJoin" || (Number(checkedAt) || 0) >= a.fireAt - AUTO_JOIN_RECHECK) continue
+      fetch = true
+      if (l === 0) hold[a.identity] = true
+    }
+  }
+  return { hold: hold, fetch: fetch }
 }
 
 // Fired-identity bookkeeping kept on disk; drop entries older than two days.
@@ -819,6 +888,9 @@ if (typeof module !== "undefined") {
     menuAppearance: menuAppearance,
     menuSections: menuSections,
     dueActions: dueActions,
+    AUTO_JOIN_RECHECK: AUTO_JOIN_RECHECK,
+    autoJoinRecheck: autoJoinRecheck,
+    sameMeetingKey: sameMeetingKey,
     passesEventFilter: passesEventFilter,
     snoozeKey: snoozeKey,
     dueSnoozes: dueSnoozes,

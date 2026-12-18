@@ -115,6 +115,67 @@ test("auto-join follows MeetingBar: link required, declined/all-day skipped, fil
   assert.equal(M.dueActions(tentative, Object.assign({ showTentativeEvents: "hide" }, cfg), at, {}).length, 0)
 })
 
+test("auto-join waits for a fresh fetch, asked for ahead of time", () => {
+  const cfg = { automaticEventJoin: true, automaticEventJoinTime: 60, joinEventNotification: true }
+  const e = ev(5, 30)
+  const fireAt = e.start - 60 * 1000
+  const R = M.AUTO_JOIN_RECHECK
+  // Well before: nothing due, nothing to fetch.
+  assert.deepEqual(M.autoJoinRecheck([e], cfg, fireAt - R - 1000, {}, 0), { hold: {}, fetch: false })
+  // Within the lead: fetch, nothing to hold yet.
+  assert.deepEqual(M.autoJoinRecheck([e], cfg, fireAt - R + 1000, {}, 0), { hold: {}, fetch: true })
+  // Due with only an old answer: the auto-join is held, the notification is not.
+  const held = M.autoJoinRecheck([e], cfg, fireAt, {}, fireAt - R - 1)
+  assert.equal(held.fetch, true)
+  const due = M.dueActions([e], cfg, fireAt, {})
+  assert.deepEqual(due.filter(d => held.hold[d.identity]).map(d => d.kind), ["autoJoin"])
+  // A forced fetch begun within the lead releases it.
+  assert.deepEqual(M.autoJoinRecheck([e], cfg, fireAt, {}, fireAt - R), { hold: {}, fetch: false })
+  // Declined in that fetch: nothing to join, nothing more to fetch.
+  const declined = Object.assign({}, e, { participation: "declined" })
+  assert.equal(M.dueActions([declined], cfg, fireAt, {}).filter(d => d.kind === "autoJoin").length, 0)
+  assert.deepEqual(M.autoJoinRecheck([declined], cfg, fireAt, {}, 0), { hold: {}, fetch: false })
+  // Already joined, or auto-join off: no fetch.
+  const fired = { [due.find(d => d.kind === "autoJoin").identity]: fireAt }
+  assert.equal(M.autoJoinRecheck([e], cfg, fireAt + 5000, fired, 0).fetch, false)
+  assert.equal(M.autoJoinRecheck([e], Object.assign({}, cfg, { automaticEventJoin: false }), fireAt, {}, 0).fetch, false)
+})
+
+test("one meeting on several calendars auto-joins once", () => {
+  const cfg = { automaticEventJoin: true, joinEventNotification: true }
+  const at = now + 5 * MIN
+  const meet = (account, extra) => ev(5, 30, Object.assign({
+    link: { url: "https://meet.google.com/sps-gbfv-pmy?authuser=" + account, service: "meet" } }, extra))
+  const joins = (events, fired) => M.dueActions(events, cfg, at, fired || {}).filter(d => d.kind === "autoJoin").map(d => d.event)
+  // Same start and link but for authuser: one copy opens; each still notifies.
+  const own = meet("me%40gmail.com", { hasAttendees: false })
+  const invited = meet("dev%40gmail.com")
+  assert.deepEqual(joins([own, invited]), [invited])
+  assert.equal(M.dueActions([own, invited], cfg, at, {}).filter(d => d.kind === "eventStart").length, 2)
+  assert.equal(M.sameMeetingKey(meet("a", {})), M.sameMeetingKey(meet("b", {})))
+  // The surest answer wins, then calendar order.
+  const pending = meet("a", { participation: "pending" })
+  const maybe = meet("b", { participation: "tentative" })
+  assert.deepEqual(joins([pending, maybe]), [maybe])
+  const first = meet("a"), second = meet("b")
+  assert.deepEqual(joins([first, second]), [first])
+  // Once any copy has joined, no other does, even if the pick changes.
+  const fired = {}
+  fired[M.dueActions([first, second], cfg, at, {}).find(d => d.kind === "autoJoin").identity] = at
+  assert.deepEqual(joins([meet("a", { id: first.id, participation: "pending" }), second], fired), [])
+  // A decline on one copy stops copies not answered; a yes elsewhere still opens.
+  assert.deepEqual(joins([meet("a", { participation: "declined" }), meet("b", { participation: "pending" })]), [])
+  const yes = meet("b")
+  assert.deepEqual(joins([meet("a", { participation: "declined" }), yes]), [yes])
+  // A copy whose calendar does not auto-join unanswered invitations leaves the pick to the others.
+  const other = meet("b", { participation: "pending" })
+  assert.deepEqual(joins([meet("a", { participation: "pending", autoJoinPending: false }), other]), [other])
+  // A different start or link is a different meeting.
+  const earlier = ev(4, 30, { link: own.link })
+  const otherRoom = ev(5, 30, { link: { url: "https://meet.google.com/abc-defg-hij", service: "meet" } })
+  assert.equal(joins([own, earlier, otherRoom]).length, 3)
+})
+
 test("launchable URLs and notification text", () => {
   assert.ok(M.launchableUrl("https://meet.google.com/abc"))
   assert.ok(M.launchableUrl("zoommtg://zoom.us/join?confno=1"))

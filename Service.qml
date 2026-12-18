@@ -74,6 +74,11 @@ Item {
   property bool firedLoaded: false
   property bool stateDirReady: false
   property bool pendingForce: false
+  // The helper run under way: forced, and when it began. checkedAt is when the
+  // last forced run that came back began (Model.autoJoinRecheck).
+  property bool helperForced: false
+  property double helperStartedAt: 0
+  property double checkedAt: 0
 
   readonly property var nextEvent: Model.nextEvent(events, config, now, false)
   readonly property var nextJoinable: Model.nextEvent(events, config, now, true)
@@ -82,20 +87,26 @@ Item {
 
   function refresh(force) {
     if (helper.running) {
-      if (force) pendingForce = true
+      if (force && !helperForced) pendingForce = true
       return
     }
     loading = true
+    helperForced = !!force
+    helperStartedAt = Date.now()
     helper.command = force ? ["python3", "-I", helperPath, "--force", "--config", configPath]
                            : ["python3", "-I", helperPath, "--config", configPath]
     helper.running = true
   }
 
   function applyOutput(text) {
+    // Even a forced run that failed releases held auto-joins; they then go by
+    // the cached answers, as before.
+    if (root.helperForced) root.checkedAt = root.helperStartedAt
     var out = null
     try { out = JSON.parse(String(text || "")) } catch (e) { out = null }
     if (!out || typeof out !== "object") {
       root.errors = [{ calendar: "", message: "kaigi-events returned no data" }]
+      root.runActions()
       return
     }
     root.configured = out.configured === true
@@ -392,7 +403,12 @@ Item {
 
   function runActions() {
     if (!root.firedLoaded || !root.loadedOnce) return
+    // A due auto-join stays unclaimed until a fresh fetch confirms you have
+    // not declined the meeting since (applyOutput runs this again).
+    var recheck = Model.autoJoinRecheck(root.events, root.config, root.now, root.fired, root.checkedAt)
+    if (recheck.fetch) root.refresh(true)
     var due = Model.dueActions(root.events, root.config, root.now, root.fired)
+      .filter(function(d) { return !recheck.hold[d.identity] })
     var snoozes = Model.dueSnoozes(root.events, root.fired, root.now)
     if (due.length === 0 && snoozes.due.length === 0 && snoozes.stale.length === 0) return
     var next = Model.pruneFired(root.fired, root.now)
