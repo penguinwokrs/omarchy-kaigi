@@ -492,21 +492,23 @@ function sameMeetingKey(event) {
 
 var COPY_RANK = { accepted: 0, tentative: 1, pending: 2 }
 
-// Auto-join opens one copy of each meeting: the one you answered most surely
-// (accepted, maybe, not answered, then unknown), an invitation before an
-// event without guests, then the first in calendar order. A decline on any
-// copy stops it unless another copy says yes or maybe. Returns
-// { key: { pick: event id or "", ids: [every copy's id] } }.
-function autoJoinCopies(events, config) {
+// Auto-join and the start and end notifications act on one copy of each
+// meeting: the one you answered most surely (accepted, maybe, not answered,
+// then unknown), an invitation before an event without guests, then the first
+// in calendar order. A decline on any copy stops them unless another copy says
+// yes or maybe. forJoin leaves out copies whose calendar does not auto-join
+// unanswered invitations. Returns
+// { key: { pick: event id or "", copies: [every copy] } }.
+function meetingCopies(events, config, forJoin) {
   var groups = {}
   for (var i = 0; i < (events || []).length; i++) {
     var e = events[i]
     var key = sameMeetingKey(e)
     if (!key || e.status === "cancelled" || e.allDay || isDismissed(e, config)) continue
-    var g = groups[key] || (groups[key] = { pick: "", rank: 99, declined: false, ids: [] })
-    g.ids.push(e.id)
+    var g = groups[key] || (groups[key] = { pick: "", rank: 99, declined: false, copies: [] })
+    g.copies.push(e)
     if (e.participation === "declined") { g.declined = true; continue }
-    if (!passesEventFilter(e, config) || (e.participation === "pending" && e.autoJoinPending === false)) continue
+    if (!passesEventFilter(e, config) || (forJoin && e.participation === "pending" && e.autoJoinPending === false)) continue
     var rank = (e.participation in COPY_RANK ? COPY_RANK[e.participation] : 3) * 2 + (e.hasAttendees === false ? 1 : 0)
     if (rank < g.rank) { g.rank = rank; g.pick = e.id }
   }
@@ -522,13 +524,16 @@ function dueActions(events, config, now, fired) {
   var grace = Math.max(0, Number(config.actionGraceSeconds) || 0) * 1000
   var out = []
   var plans = [
-    { kind: "eventStart", enabled: !!config.joinEventNotification, offset: Number(config.joinEventNotificationTime) || 0, anchor: "start" },
-    { kind: "eventEnd", enabled: !!config.endOfEventNotification, offset: Number(config.endOfEventNotificationTime) || 0, anchor: "end" },
-    { kind: "autoJoin", enabled: !!config.automaticEventJoin, offset: Number(config.automaticEventJoinTime) || 0, anchor: "start", needsLink: true },
+    { kind: "eventStart", enabled: !!config.joinEventNotification, offset: Number(config.joinEventNotificationTime) || 0, anchor: "start", oneCopy: "notify" },
+    { kind: "eventEnd", enabled: !!config.endOfEventNotification, offset: Number(config.endOfEventNotificationTime) || 0, anchor: "end", oneCopy: "notify" },
+    { kind: "autoJoin", enabled: !!config.automaticEventJoin, offset: Number(config.automaticEventJoinTime) || 0, anchor: "start", needsLink: true, oneCopy: "join" },
     { kind: "hookStart", enabled: config.eventHooks === true, offset: 0, anchor: "start" },
     { kind: "hookEnd", enabled: config.eventHooks === true, offset: 0, anchor: "end" }
   ]
-  var copies = config.automaticEventJoin ? autoJoinCopies(events, config) : {}
+  var copies = {
+    join: config.automaticEventJoin ? meetingCopies(events, config, true) : {},
+    notify: config.joinEventNotification || config.endOfEventNotification ? meetingCopies(events, config, false) : {}
+  }
   for (var i = 0; i < (events || []).length; i++) {
     var e = events[i]
     if (!passesEventFilter(e, config)) continue
@@ -543,15 +548,17 @@ function dueActions(events, config, now, fired) {
       if (plan.kind === "autoJoin" && e.participation === "pending" && e.autoJoinPending === false) continue
       var anchor = plan.anchor === "end" ? e.end : e.start
       var fireAt = anchor - plan.offset * 1000
-      // Only the chosen copy auto-joins, and none once any copy has (the
-      // choice can change when a fetch brings new answers).
-      if (plan.kind === "autoJoin") {
-        var group = copies[sameMeetingKey(e)]
+      // Of a meeting on several calendars only the chosen copy acts, and none
+      // once any copy has (the choice can change when a fetch brings new
+      // answers). An event without a link is a meeting of its own.
+      var key = plan.oneCopy ? sameMeetingKey(e) : ""
+      if (key) {
+        var group = copies[plan.oneCopy][key]
         if (!group || group.pick !== e.id) continue
-        var joined = false
-        for (var c = 0; c < group.ids.length; c++)
-          if (fired && fired[actionIdentity({ id: group.ids[c], start: e.start }, plan.kind, plan.offset)]) joined = true
-        if (joined) continue
+        var done = false
+        for (var c = 0; c < group.copies.length; c++)
+          if (fired && fired[actionIdentity(group.copies[c], plan.kind, plan.offset)]) done = true
+        if (done) continue
       }
       // Past the anchor (start or end) a start-type action is stale.
       var lastUseful = Math.min(fireAt + grace, plan.anchor === "end" ? e.end + grace : e.end)

@@ -141,17 +141,18 @@ test("auto-join waits for a fresh fetch, asked for ahead of time", () => {
   assert.equal(M.autoJoinRecheck([e], Object.assign({}, cfg, { automaticEventJoin: false }), fireAt, {}, 0).fetch, false)
 })
 
-test("one meeting on several calendars auto-joins once", () => {
+test("one meeting on several calendars auto-joins and notifies once", () => {
   const cfg = { automaticEventJoin: true, joinEventNotification: true }
   const at = now + 5 * MIN
   const meet = (account, extra) => ev(5, 30, Object.assign({
     link: { url: "https://meet.google.com/sps-gbfv-pmy?authuser=" + account, service: "meet" } }, extra))
   const joins = (events, fired) => M.dueActions(events, cfg, at, fired || {}).filter(d => d.kind === "autoJoin").map(d => d.event)
-  // Same start and link but for authuser: one copy opens; each still notifies.
+  const notes = (events, fired, when) => M.dueActions(events, cfg, when || at, fired || {}).filter(d => d.kind === "eventStart").map(d => d.event)
+  // Same start and link but for authuser: one copy opens and notifies.
   const own = meet("me%40gmail.com", { hasAttendees: false })
   const invited = meet("dev%40gmail.com")
   assert.deepEqual(joins([own, invited]), [invited])
-  assert.equal(M.dueActions([own, invited], cfg, at, {}).filter(d => d.kind === "eventStart").length, 2)
+  assert.deepEqual(notes([own, invited]), [invited])
   assert.equal(M.sameMeetingKey(meet("a", {})), M.sameMeetingKey(meet("b", {})))
   // The surest answer wins, then calendar order.
   const pending = meet("a", { participation: "pending" })
@@ -167,13 +168,26 @@ test("one meeting on several calendars auto-joins once", () => {
   assert.deepEqual(joins([meet("a", { participation: "declined" }), meet("b", { participation: "pending" })]), [])
   const yes = meet("b")
   assert.deepEqual(joins([meet("a", { participation: "declined" }), yes]), [yes])
+  // Notifications follow the same choice, and stop once any copy has notified.
+  assert.deepEqual(notes([meet("a", { participation: "declined" }), meet("b", { participation: "pending" })]), [])
+  const noted = {}
+  noted[M.dueActions([first, second], cfg, at, {}).find(d => d.kind === "eventStart").identity] = at
+  assert.deepEqual(notes([meet("a", { id: first.id, participation: "pending" }), second], noted), [])
+  // The end notification too.
+  const endCfg = { endOfEventNotification: true }
+  assert.equal(M.dueActions([first, second], endCfg, first.end, {}).filter(d => d.kind === "eventEnd").length, 1)
   // A copy whose calendar does not auto-join unanswered invitations leaves the pick to the others.
   const other = meet("b", { participation: "pending" })
-  assert.deepEqual(joins([meet("a", { participation: "pending", autoJoinPending: false }), other]), [other])
+  const optedOut = meet("a", { participation: "pending", autoJoinPending: false })
+  assert.deepEqual(joins([optedOut, other]), [other])
+  // It still notifies, being first in calendar order.
+  assert.deepEqual(notes([optedOut, other]), [optedOut])
   // A different start or link is a different meeting.
   const earlier = ev(4, 30, { link: own.link })
   const otherRoom = ev(5, 30, { link: { url: "https://meet.google.com/abc-defg-hij", service: "meet" } })
   assert.equal(joins([own, earlier, otherRoom]).length, 3)
+  // Events without a link are never merged.
+  assert.equal(notes([ev(5, 30, { link: null }), ev(5, 30, { link: null })]).length, 2)
 })
 
 test("launchable URLs and notification text", () => {
